@@ -1,0 +1,272 @@
+import Foundation
+import GRDB
+
+/// Which clips a shelf tab shows.
+public enum ClipScope: Hashable, Sendable {
+    case history
+    case pinned
+    case pinboard(Int64)
+}
+
+/// A clip about to be saved, before it has an id.
+public struct ClipDraft: Sendable {
+    public var kind: ClipKind
+    public var text: String
+    public var filePaths: String?
+    public var imageName: String?
+    public var source: SourceApp
+    public var contentHash: String
+    public var date: Date
+
+    public init(kind: ClipKind, text: String, filePaths: String? = nil, imageName: String? = nil,
+                source: SourceApp, contentHash: String, date: Date = Date()) {
+        self.kind = kind
+        self.text = text
+        self.filePaths = filePaths
+        self.imageName = imageName
+        self.source = source
+        self.contentHash = contentHash
+        self.date = date
+    }
+}
+
+// MARK: - Clips
+
+extension AppDatabase {
+    /// Saves a capture. Copying the same content again moves the existing clip to the front
+    /// instead of adding a duplicate.
+    @discardableResult
+    public func saveClip(_ draft: ClipDraft) throws -> Clip {
+        try writer.write { db in
+            if var existing = try Clip.filter(Column("contentHash") == draft.contentHash).fetchOne(db) {
+                existing.createdAt = draft.date
+                existing.sourceBundleID = draft.source.bundleID ?? existing.sourceBundleID
+                existing.sourceName = draft.source.name ?? existing.sourceName
+                try existing.update(db)
+                return existing
+            }
+            var clip = Clip(
+                kind: draft.kind, text: draft.text, filePaths: draft.filePaths, imageName: draft.imageName,
+                sourceBundleID: draft.source.bundleID, sourceName: draft.source.name,
+                contentHash: draft.contentHash, createdAt: draft.date
+            )
+            try clip.insert(db)
+            return clip
+        }
+    }
+
+    /// Newest first. `query` matches word prefixes in the text, text found in images and the source app.
+    public func clips(in scope: ClipScope, matching query: String = "", limit: Int = 300) throws -> [Clip] {
+        try writer.read { db in
+            var sql = "SELECT clip.* FROM clip"
+            var arguments: [(any DatabaseValueConvertible)?] = []
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                guard let pattern = FTS5Pattern(matchingAllPrefixesIn: trimmed) else { return [] }
+                sql += " JOIN clip_ft ON clip_ft.rowid = clip.id AND clip_ft MATCH ?"
+                arguments.append(pattern)
+            }
+            switch scope {
+            case .history:
+                break
+            case .pinned:
+                sql += " WHERE clip.pinned = 1"
+            case .pinboard(let id):
+                sql += " WHERE clip.pinboardID = ?"
+                arguments.append(id)
+            }
+            sql += " ORDER BY clip.createdAt DESC LIMIT ?"
+            arguments.append(limit)
+            return try Clip.fetchAll(db, sql: sql, arguments: StatementArguments(arguments))
+        }
+    }
+
+    public func clip(id: Int64) throws -> Clip? {
+        try writer.read { db in try Clip.fetchOne(db, key: id) }
+    }
+
+    public func setPinned(_ pinned: Bool, clipID: Int64) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE clip SET pinned = ? WHERE id = ?", arguments: [pinned, clipID])
+        }
+    }
+
+    public func setPinboard(_ pinboardID: Int64?, clipID: Int64) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE clip SET pinboardID = ? WHERE id = ?", arguments: [pinboardID, clipID])
+        }
+    }
+
+    public func updateOCR(_ text: String?, clipID: Int64) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE clip SET ocrText = ? WHERE id = ?", arguments: [text, clipID])
+        }
+    }
+
+    /// Pasting a clip moves it to the front, as copying it again would.
+    public func recordUse(clipID: Int64, at date: Date = Date()) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE clip SET useCount = useCount + 1, createdAt = ? WHERE id = ?",
+                           arguments: [date, clipID])
+        }
+    }
+
+    /// Deletes a clip. Returns the name of its stored image, if any, so the caller can remove the file.
+    @discardableResult
+    public func deleteClip(id: Int64) throws -> String? {
+        try writer.write { db in
+            let clip = try Clip.fetchOne(db, key: id)
+            _ = try Clip.deleteOne(db, key: id)
+            return clip?.imageName
+        }
+    }
+
+    /// Removes history beyond `maxCount` clips and older than `maxAge`. Pinned clips and clips on a
+    /// pinboard are never removed. Returns stored image names that are no longer used.
+    @discardableResult
+    public func prune(maxCount: Int?, maxAge: TimeInterval?, now: Date = Date()) throws -> [String] {
+        try writer.write { db in
+            var victims: [Clip] = []
+            let loose = "pinned = 0 AND pinboardID IS NULL"
+            if let maxAge {
+                victims += try Clip.fetchAll(db, sql: "SELECT * FROM clip WHERE \(loose) AND createdAt < ?",
+                                             arguments: [now.addingTimeInterval(-maxAge)])
+            }
+            if let maxCount {
+                victims += try Clip.fetchAll(db, sql: """
+                    SELECT * FROM clip WHERE \(loose) ORDER BY createdAt DESC LIMIT -1 OFFSET ?
+                    """, arguments: [max(0, maxCount)])
+            }
+            let ids = Set(victims.compactMap(\.id))
+            guard !ids.isEmpty else { return [] }
+            _ = try Clip.deleteAll(db, keys: Array(ids))
+            return Array(Set(victims.compactMap(\.imageName)))
+        }
+    }
+
+    /// Clears history, keeping pinned clips and pinboards. Returns stored image names to remove.
+    @discardableResult
+    public func clearHistory() throws -> [String] {
+        try writer.write { db in
+            let victims = try Clip.fetchAll(db, sql: "SELECT * FROM clip WHERE pinned = 0 AND pinboardID IS NULL")
+            _ = try Clip.deleteAll(db, keys: victims.compactMap(\.id))
+            return victims.compactMap(\.imageName)
+        }
+    }
+
+    public func clipCount() throws -> Int {
+        try writer.read { db in try Clip.fetchCount(db) }
+    }
+}
+
+// MARK: - Pinboards
+
+extension AppDatabase {
+    public func pinboards() throws -> [Pinboard] {
+        try writer.read { db in try Pinboard.order(Column("createdAt")).fetchAll(db) }
+    }
+
+    @discardableResult
+    public func createPinboard(named name: String) throws -> Pinboard {
+        try writer.write { db in
+            let count = try Pinboard.fetchCount(db)
+            var board = Pinboard(name: name, colorHex: Pinboard.palette[count % Pinboard.palette.count])
+            try board.insert(db)
+            return board
+        }
+    }
+
+    public func renamePinboard(id: Int64, to name: String) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE pinboard SET name = ? WHERE id = ?", arguments: [name, id])
+        }
+    }
+
+    /// Deletes the pinboard; its clips stay in history.
+    public func deletePinboard(id: Int64) throws {
+        try writer.write { db in _ = try Pinboard.deleteOne(db, key: id) }
+    }
+}
+
+// MARK: - Snippets
+
+extension AppDatabase {
+    public func snippets(matching query: String = "") throws -> [Snippet] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let all = try writer.read { db in
+            try Snippet.order(Column("useCount").desc, Column("createdAt").desc).fetchAll(db)
+        }
+        guard !q.isEmpty else { return all }
+        return all.filter { ($0.title + " " + $0.body).lowercased().contains(q) }
+    }
+
+    @discardableResult
+    public func saveSnippet(_ snippet: Snippet) throws -> Snippet {
+        try writer.write { db in
+            var copy = snippet
+            try copy.save(db)
+            return copy
+        }
+    }
+
+    public func deleteSnippet(id: Int64) throws {
+        try writer.write { db in _ = try Snippet.deleteOne(db, key: id) }
+    }
+
+    public func recordSnippetUse(id: Int64) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE snippet SET useCount = useCount + 1 WHERE id = ?", arguments: [id])
+        }
+    }
+}
+
+// MARK: - Notes
+
+extension AppDatabase {
+    /// Pinned notes first, then the most recently edited.
+    public func notes(matching query: String = "") throws -> [Note] {
+        try writer.read { db in
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return try Note.order(Column("pinned").desc, Column("updatedAt").desc).fetchAll(db)
+            }
+            guard let pattern = FTS5Pattern(matchingAllPrefixesIn: trimmed) else { return [] }
+            return try Note.fetchAll(db, sql: """
+                SELECT note.* FROM note JOIN note_ft ON note_ft.rowid = note.id AND note_ft MATCH ?
+                ORDER BY note.pinned DESC, note.updatedAt DESC
+                """, arguments: [pattern])
+        }
+    }
+
+    /// Adds a note, unless the text is blank.
+    @discardableResult
+    public func addNote(_ body: String, at date: Date = Date()) throws -> Note? {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return try writer.write { db in
+            var note = Note(body: trimmed, createdAt: date, updatedAt: date)
+            try note.insert(db)
+            return note
+        }
+    }
+
+    public func updateNote(id: Int64, body: String, at date: Date = Date()) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE note SET body = ?, updatedAt = ? WHERE id = ?", arguments: [body, date, id])
+        }
+    }
+
+    public func setNotePinned(_ pinned: Bool, id: Int64) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE note SET pinned = ? WHERE id = ?", arguments: [pinned, id])
+        }
+    }
+
+    public func deleteNote(id: Int64) throws {
+        try writer.write { db in _ = try Note.deleteOne(db, key: id) }
+    }
+
+    public func note(id: Int64) throws -> Note? {
+        try writer.read { db in try Note.fetchOne(db, key: id) }
+    }
+}

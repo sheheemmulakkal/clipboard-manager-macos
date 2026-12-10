@@ -1,0 +1,71 @@
+name: Clip
+options:
+  bundleIdPrefix: app.clip
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  GRDB:
+    url: https://github.com/groue/GRDB.swift
+    from: "7.0.0"
+  KeyboardShortcuts:
+    url: https://github.com/sindresorhus/KeyboardShortcuts
+    from: "2.0.0"
+targets:
+  ClipCore:
+    type: framework
+    platform: macOS
+    sources: [Sources/ClipCore]
+    dependencies:
+      - package: GRDB
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.clip.ClipCore
+        GENERATE_INFOPLIST_FILE: YES
+  Clip:
+    type: application
+    platform: macOS
+    sources: [Sources/Clip]
+    dependencies:
+      - target: ClipCore
+      - package: KeyboardShortcuts
+    info:
+      path: Sources/Clip/Info.plist
+      properties:
+        LSUIElement: true
+        CFBundleDisplayName: Clip
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSApplicationCategoryType: public.app-category.productivity
+        NSHumanReadableCopyright: "Clip — a quiet clipboard for Mac"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.clip.Clip
+        PRODUCT_NAME: Clip
+  ClipCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests/ClipCoreTests]
+    dependencies:
+      - target: ClipCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Clip:
+    build:
+      targets:
+        Clip: all
+        ClipCoreTests: [test]
+    test:
+      targets: [ClipCoreTests]

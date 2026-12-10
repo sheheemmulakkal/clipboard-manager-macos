@@ -1,0 +1,6 @@
+build/
+DerivedData/
+Clip.xcodeproj/
+*.xcuserstate
+.DS_Store
+dist/
