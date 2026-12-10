@@ -17,6 +17,8 @@ public struct ClipDraft: Sendable {
     public var source: SourceApp
     public var contentHash: String
     public var date: Date
+    public var rich: RichText?
+    public var pixelSize: (Int, Int)?
 
     public init(kind: ClipKind, text: String, filePaths: String? = nil, imageName: String? = nil,
                 source: SourceApp, contentHash: String, date: Date = Date()) {
@@ -42,24 +44,33 @@ extension AppDatabase {
                 existing.createdAt = draft.date
                 existing.sourceBundleID = draft.source.bundleID ?? existing.sourceBundleID
                 existing.sourceName = draft.source.name ?? existing.sourceName
+                if let rich = draft.rich {
+                    existing.richType = rich.type
+                    existing.richData = rich.data
+                }
                 try existing.update(db)
                 return existing
             }
             var clip = Clip(
                 kind: draft.kind, text: draft.text, filePaths: draft.filePaths, imageName: draft.imageName,
                 sourceBundleID: draft.source.bundleID, sourceName: draft.source.name,
-                contentHash: draft.contentHash, createdAt: draft.date
+                contentHash: draft.contentHash, createdAt: draft.date,
+                richType: draft.rich?.type, richData: draft.rich?.data,
+                pixelWidth: draft.pixelSize?.0, pixelHeight: draft.pixelSize?.1
             )
             try clip.insert(db)
             return clip
         }
     }
 
-    /// Newest first. `query` matches word prefixes in the text, text found in images and the source app.
-    public func clips(in scope: ClipScope, matching query: String = "", limit: Int = 300) throws -> [Clip] {
+    /// Newest first. `query` matches word prefixes in the text, text found in images, the source app,
+    /// and the clip's label, tag and note. `kinds` and `tag` narrow the result further.
+    public func clips(in scope: ClipScope, matching query: String = "", kinds: Set<ClipKind>? = nil,
+                      tag: String? = nil, limit: Int = 300) throws -> [Clip] {
         try writer.read { db in
             var sql = "SELECT clip.* FROM clip"
             var arguments: [(any DatabaseValueConvertible)?] = []
+            var conditions: [String] = []
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 guard let pattern = FTS5Pattern(matchingAllPrefixesIn: trimmed) else { return [] }
@@ -70,14 +81,79 @@ extension AppDatabase {
             case .history:
                 break
             case .pinned:
-                sql += " WHERE clip.pinned = 1"
+                conditions.append("clip.pinned = 1")
             case .pinboard(let id):
-                sql += " WHERE clip.pinboardID = ?"
+                conditions.append("clip.pinboardID = ?")
                 arguments.append(id)
+            }
+            if let kinds, !kinds.isEmpty {
+                conditions.append("clip.kind IN (\(Array(repeating: "?", count: kinds.count).joined(separator: ",")))")
+                arguments += kinds.map(\.rawValue).sorted()
+            }
+            if let tag {
+                conditions.append("clip.tag = ?")
+                arguments.append(tag)
+            }
+            if !conditions.isEmpty {
+                sql += " WHERE " + conditions.joined(separator: " AND ")
             }
             sql += " ORDER BY clip.createdAt DESC LIMIT ?"
             arguments.append(limit)
             return try Clip.fetchAll(db, sql: sql, arguments: StatementArguments(arguments))
+        }
+    }
+
+    /// Sets the user's label, tag, colour and note on a clip. Blank strings clear them.
+    public func updateDetails(clipID: Int64, label: String?, tag: String?, colorName: String?, note: String?) throws {
+        func clean(_ s: String?) -> String? {
+            guard let t = s?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+            return t
+        }
+        try writer.write { db in
+            try db.execute(sql: "UPDATE clip SET label = ?, tag = ?, colorName = ?, note = ? WHERE id = ?",
+                           arguments: [clean(label), clean(tag), clean(colorName), clean(note), clipID])
+        }
+    }
+
+    /// Replaces a text clip's content. Re-classifies it and drops its formatted copy, which no
+    /// longer matches. If the new text equals another clip, that duplicate is removed.
+    public func updateText(clipID: Int64, text: String) throws {
+        try writer.write { db in
+            guard var clip = try Clip.fetchOne(db, key: clipID), clip.kind.isTextual else { return }
+            let hash = ContentHash.of("t", text)
+            try db.execute(sql: "DELETE FROM clip WHERE contentHash = ? AND id != ?", arguments: [hash, clipID])
+            clip.text = text
+            clip.kind = ContentClassifier.classify(text)
+            clip.contentHash = hash
+            clip.richType = nil
+            clip.richData = nil
+            try clip.update(db)
+        }
+    }
+
+    /// Tags in use, most used first.
+    public func tags() throws -> [String] {
+        try writer.read { db in
+            try String.fetchAll(db, sql: """
+                SELECT tag FROM clip WHERE tag IS NOT NULL GROUP BY tag ORDER BY COUNT(*) DESC, tag
+                """)
+        }
+    }
+
+    /// Puts back clips removed by `clearHistory`, for undo. Clips whose content was copied
+    /// again in the meantime are skipped.
+    public func restore(_ clips: [Clip]) throws {
+        try writer.write { db in
+            for var clip in clips {
+                try clip.insert(db, onConflict: .ignore)
+            }
+        }
+    }
+
+    /// Image names referenced by any clip.
+    public func imageNamesInUse() throws -> Set<String> {
+        try writer.read { db in
+            Set(try String.fetchAll(db, sql: "SELECT imageName FROM clip WHERE imageName IS NOT NULL"))
         }
     }
 
@@ -144,13 +220,14 @@ extension AppDatabase {
         }
     }
 
-    /// Clears history, keeping pinned clips and pinboards. Returns stored image names to remove.
+    /// Clears history, keeping pinned clips and pinboard clips. Returns the removed clips, so the
+    /// caller can offer undo (`restore`) and delete their images afterwards.
     @discardableResult
-    public func clearHistory() throws -> [String] {
+    public func clearHistory() throws -> [Clip] {
         try writer.write { db in
             let victims = try Clip.fetchAll(db, sql: "SELECT * FROM clip WHERE pinned = 0 AND pinboardID IS NULL")
             _ = try Clip.deleteAll(db, keys: victims.compactMap(\.id))
-            return victims.compactMap(\.imageName)
+            return victims
         }
     }
 

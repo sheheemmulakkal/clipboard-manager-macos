@@ -3,8 +3,11 @@ import ClipCore
 import SwiftUI
 
 extension Color {
-    /// Clip's one accent: a warm amber.
-    static let clipAccent = Color(red: 0.949, green: 0.710, blue: 0.267)
+    /// Clip's one accent: warm amber unless the user picked another.
+    static var clipAccent: Color {
+        let choice = UserDefaults.standard.string(forKey: "accent").flatMap(AccentChoice.init(rawValue:)) ?? .amber
+        return Color(hex: choice.hex)
+    }
 
     init(_ value: ColorValue) {
         self.init(.sRGB, red: Double(value.red) / 255, green: Double(value.green) / 255,
@@ -87,6 +90,17 @@ enum IconCache {
     }
 }
 
+/// A steady colour per tag, from the clip colour palette.
+enum TagStyle {
+    static func color(for tag: String) -> Color {
+        let fixed: [String: ClipColor] = ["Work": .blue, "Personal": .green, "Security": .red, "Ideas": .purple, "Snippets": .orange]
+        if let c = fixed[tag] { return Color(hex: c.hex) }
+        let sum = tag.unicodeScalars.reduce(0) { $0 &+ Int($1.value) }
+        let all = ClipColor.allCases
+        return Color(hex: all[sum % all.count].hex)
+    }
+}
+
 enum RelativeTime {
     static func string(from date: Date, now: Date = Date()) -> String {
         let seconds = now.timeIntervalSince(date)
@@ -96,7 +110,12 @@ enum RelativeTime {
         case ..<86_400: return "\(Int(seconds / 3600)) hr ago"
         default:
             if Calendar.current.isDateInYesterday(date) { return "Yesterday" }
-            return date.formatted(.dateTime.month(.abbreviated).day())
+            let days = Int(seconds / 86_400)
+            if days < 7 { return "\(days) days ago" }
+            if Calendar.current.isDate(date, equalTo: now, toGranularity: .year) {
+                return date.formatted(.dateTime.month(.abbreviated).day())
+            }
+            return date.formatted(.dateTime.month(.abbreviated).day().year())
         }
     }
 

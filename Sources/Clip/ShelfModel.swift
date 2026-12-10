@@ -8,7 +8,57 @@ enum ShelfTab: Hashable {
 }
 
 enum FocusField: Hashable {
-    case search, composer, noteEditor, pinboardName
+    case search, composer, noteEditor, pinboardName, editor
+}
+
+/// The chips under the tabs: kinds of clip, then the user's tags.
+enum ShelfFilter: Hashable {
+    case all, text, images, links, code, files
+    case tag(String)
+
+    static let kindFilters: [ShelfFilter] = [.all, .text, .images, .links, .code, .files]
+
+    var title: String {
+        switch self {
+        case .all: "All"
+        case .text: "Text"
+        case .images: "Images"
+        case .links: "Links"
+        case .code: "Code"
+        case .files: "Files"
+        case .tag(let t): t
+        }
+    }
+
+    var kinds: Set<ClipKind>? {
+        switch self {
+        case .all, .tag: nil
+        case .text: [.text, .email, .path, .color, .secret]
+        case .images: [.image]
+        case .links: [.link, .email]
+        case .code: [.code, .shell]
+        case .files: [.file]
+        }
+    }
+
+    var tag: String? {
+        if case .tag(let t) = self { return t }
+        return nil
+    }
+}
+
+/// The clip being edited: its title, tag, colour, note and (for text) its content.
+struct ClipEditorState: Equatable {
+    var clipID: Int64
+    var kind: ClipKind
+    var label: String
+    var tag: String
+    var colorName: String?
+    var note: String
+    var text: String
+    var originalText: String
+    /// Opened with "Add note…": the note field gets focus first.
+    var focusNote: Bool
 }
 
 /// A password copied from a password manager. Kept in memory only, never written to disk.
@@ -41,7 +91,7 @@ enum ShelfItem: Identifiable, Equatable {
 
     var kindLabel: String {
         switch self {
-        case .clip(let c): c.kind.label
+        case .clip(let c): c.displayTitle
         case .secret: "Password"
         case .snippet: "Snippet"
         }
@@ -85,8 +135,19 @@ final class ShelfModel: ObservableObject {
     @Published private(set) var stack = PasteStack()
     @Published private(set) var now = Date()
 
+    @Published private(set) var tags: [String] = []
+    /// In the History tab, how many of the first items are pinned clips.
+    @Published private(set) var pinnedCount = 0
+    /// Removed by "Clear history" and still restorable.
+    @Published private(set) var undoableClear: [Clip]?
+
     @Published var tab: ShelfTab = .history { didSet { if tab != oldValue { selectedID = nil; reload() } } }
+    @Published var filter: ShelfFilter = .all { didSet { if filter != oldValue { selectedID = nil; reload() } } }
     @Published var query = "" { didSet { if query != oldValue { reload() } } }
+    /// Set by ⌘K or "/": digits go into the search instead of pasting.
+    @Published var searchMode = false
+    @Published var previewOpen = false
+    @Published var editor: ClipEditorState?
     @Published var selectedID: String?
     @Published var stackEnabled = false { didSet { if !stackEnabled { stack.clear() } } }
     @Published var status: String?
@@ -98,12 +159,13 @@ final class ShelfModel: ObservableObject {
     @Published var noteBody = "" { didSet { if noteBody != oldValue { scheduleNoteSave() } } }
 
     /// Set by the panel controller.
-    var onPaste: ((PastePayload, Clip?) -> Void)?
+    var onPaste: ((PastePayload, Clip?, Bool) -> Void)?
     var onDismiss: (() -> Void)?
 
     private var secretTimer: Timer?
     private var statusTask: Task<Void, Never>?
     private var noteSaveTask: Task<Void, Never>?
+    private var undoTask: Task<Void, Never>?
 
     init(db: AppDatabase, images: ImageStore, settings: AppSettings) {
         self.db = db
@@ -121,20 +183,26 @@ final class ShelfModel: ObservableObject {
                 tab = .history
                 return
             }
+            tags = try db.tags()
+            if let tag = filter.tag, !tags.contains(tag) { filter = .all; return }
+            pinnedCount = 0
             switch tab {
             case .snippets:
                 items = try db.snippets(matching: query).map(ShelfItem.snippet)
-            case .history, .pinned, .pinboard:
-                let scope: ClipScope = switch tab {
-                case .pinned: .pinned
-                case .pinboard(let id): .pinboard(id)
-                default: .history
+            case .history:
+                // Pinned clips first, then the rest newest first.
+                let pinned = try db.clips(in: .pinned, matching: query, kinds: filter.kinds, tag: filter.tag)
+                let rest = try db.clips(in: .history, matching: query, kinds: filter.kinds, tag: filter.tag)
+                    .filter { !$0.pinned }
+                var list = pinned.map(ShelfItem.clip)
+                pinnedCount = list.count
+                if query.isEmpty, filter == .all {
+                    list += secrets.reversed().map(ShelfItem.secret)
                 }
-                var list = try db.clips(in: scope, matching: query).map(ShelfItem.clip)
-                if tab == .history, query.isEmpty {
-                    list = secrets.reversed().map(ShelfItem.secret) + list
-                }
-                items = list
+                items = list + rest.map(ShelfItem.clip)
+            case .pinned, .pinboard:
+                let scope: ClipScope = if case .pinboard(let id) = tab { .pinboard(id) } else { .pinned }
+                items = try db.clips(in: scope, matching: query, kinds: filter.kinds, tag: filter.tag).map(ShelfItem.clip)
             }
             notes = try db.notes(matching: query)
             recent = try db.clips(in: .history, limit: 6)
@@ -152,19 +220,32 @@ final class ShelfModel: ObservableObject {
     /// Called just before the shelf appears.
     func willShow(focus: FocusField?) {
         now = Date()
-        status = nil
+        if undoableClear == nil { status = nil }
         selectedID = nil
+        searchMode = false
+        previewOpen = false
+        editor = nil
         reload()
         focusField = focus
     }
 
     var selected: ShelfItem? { items.first { $0.id == selectedID } }
+    var selectedIndex: Int? { items.firstIndex { $0.id == selectedID } }
+
+    /// Whether typing 1–9 pastes (just opened, nothing typed, not in search mode).
+    var digitsPaste: Bool {
+        settings.digitsPaste && query.isEmpty && !searchMode && editor == nil
+            && (focusField == .search || focusField == nil)
+    }
 
     func moveSelection(by delta: Int) {
         guard !items.isEmpty else { return }
-        let current = items.firstIndex { $0.id == selectedID } ?? 0
+        let current = selectedIndex ?? 0
         selectedID = items[min(max(current + delta, 0), items.count - 1)].id
     }
+
+    func selectFirst() { selectedID = items.first?.id }
+    func selectLast() { selectedID = items.last?.id }
 
     // MARK: Capture
 
@@ -215,22 +296,25 @@ final class ShelfModel: ObservableObject {
             switch c.kind {
             case .file: return .files(c.fileURLs)
             case .image: return c.imageName.map { .image(images.url(for: $0)) }
-            default: return .text(c.text)
+            default:
+                let rich = c.richType.flatMap { type in c.richData.map { RichText(type: type, data: $0) } }
+                return .text(c.text, rich: rich)
             }
         case .secret(let s): return .secret(s.value)
-        case .snippet(let s): return .text(s.body)
+        case .snippet(let s): return .plain(s.body)
         }
     }
 
-    func paste(_ item: ShelfItem) {
+    /// `plain` pastes text without its formatting.
+    func paste(_ item: ShelfItem, plain: Bool = false) {
         guard let payload = payload(for: item) else { return }
         if case .snippet(let s) = item, let id = s.id { try? db.recordSnippetUse(id: id) }
         if let id = item.clip?.id { stack.remove(id) }
-        onPaste?(payload, item.clip)
+        onPaste?(payload, item.clip, plain)
     }
 
-    func pasteSelected() {
-        if let selected { paste(selected) }
+    func pasteSelected(plain: Bool = false) {
+        if let selected { paste(selected, plain: plain) }
     }
 
     func paste(at index: Int) {
@@ -240,7 +324,16 @@ final class ShelfModel: ObservableObject {
     }
 
     func pasteNote(_ note: Note) {
-        onPaste?(.text(note.body), nil)
+        onPaste?(.plain(note.body), nil, false)
+    }
+
+    /// Copies without pasting.
+    func copyItem(_ item: ShelfItem) {
+        guard let payload = payload(for: item) else { return }
+        Paster.write(payload)
+        if let id = item.clip?.id { try? db.recordUse(clipID: id) }
+        flash("Copied")
+        reload()
     }
 
     /// The next clip of the paste stack, removed from the queue.
@@ -269,7 +362,19 @@ final class ShelfModel: ObservableObject {
         case .clip(let c):
             var list: [ShelfAction] = []
             switch c.kind {
-            case .text:
+            case .text, .email, .path, .shell, .secret:
+                if c.kind == .path {
+                    let url = URL(fileURLWithPath: (c.text as NSString).expandingTildeInPath)
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        list.append(ShelfAction(title: "Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) })
+                    }
+                }
+                if c.kind == .email, let url = URL(string: "mailto:\(c.text)") {
+                    list.append(ShelfAction(title: "Write email") { NSWorkspace.shared.open(url) })
+                }
+                if c.richData != nil {
+                    list.append(ShelfAction(title: "Paste as plain text") { [weak self] in self?.paste(.clip(c), plain: true) })
+                }
                 list.append(ShelfAction(title: "Save as note") { [weak self] in self?.saveAsNote(c) })
                 list.append(ShelfAction(title: "Save as snippet") { [weak self] in self?.saveAsSnippet(c) })
             case .link:
@@ -309,7 +414,7 @@ final class ShelfModel: ObservableObject {
     }
 
     func copy(_ text: String, label: String) {
-        Paster.write(.text(text))
+        Paster.write(.plain(text))
         flash("Copied \(label)")
     }
 
@@ -333,10 +438,13 @@ final class ShelfModel: ObservableObject {
     }
 
     func delete(_ item: ShelfItem) {
+        if previewOpen, item.id == selectedID { previewOpen = false }
         switch item {
         case .clip(let c):
             guard let id = c.id else { return }
-            if let name = try? db.deleteClip(id: id) { images.delete(name) }
+            if let name = try? db.deleteClip(id: id), (try? db.imageNamesInUse().contains(name)) != true {
+                images.delete(name)
+            }
             stack.remove(id)
         case .secret(let s):
             secrets.removeAll { $0.id == s.id }
@@ -386,6 +494,103 @@ final class ShelfModel: ObservableObject {
         return string
     }
 
+    // MARK: Details, preview, clear
+
+    func setTag(_ tag: String?, for clip: Clip) {
+        guard let id = clip.id else { return }
+        try? db.updateDetails(clipID: id, label: clip.label, tag: tag, colorName: clip.colorName, note: clip.note)
+        reload()
+    }
+
+    func setColor(_ color: ClipColor?, for clip: Clip) {
+        guard let id = clip.id else { return }
+        try? db.updateDetails(clipID: id, label: clip.label, tag: clip.tag, colorName: color?.rawValue, note: clip.note)
+        reload()
+    }
+
+    /// Opens the editor for a clip's title, tag, colour, note and text.
+    func edit(_ clip: Clip, focusNote: Bool = false) {
+        guard let id = clip.id else { return }
+        previewOpen = false
+        selectedID = ShelfItem.clip(clip).id
+        editor = ClipEditorState(
+            clipID: id, kind: clip.kind, label: clip.label ?? "", tag: clip.tag ?? "",
+            colorName: clip.colorName, note: clip.note ?? "", text: clip.text, originalText: clip.text,
+            focusNote: focusNote)
+        focusField = .editor
+    }
+
+    func editSelected() {
+        if let clip = selected?.clip { edit(clip) }
+    }
+
+    func saveEditor() {
+        guard let e = editor else { return }
+        do {
+            try db.updateDetails(clipID: e.clipID, label: e.label, tag: e.tag, colorName: e.colorName, note: e.note)
+            if e.kind.isTextual, e.text != e.originalText,
+               !e.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try db.updateText(clipID: e.clipID, text: e.text)
+            }
+            flash("Saved")
+        } catch {
+            flash("Couldn't save: \(error.localizedDescription)")
+        }
+        closeEditor()
+    }
+
+    func closeEditor() {
+        editor = nil
+        focusField = .search
+        reload()
+    }
+
+    func togglePreview() {
+        guard selected != nil else { return }
+        previewOpen.toggle()
+    }
+
+    /// Clears unpinned history. It can be undone for a few seconds; images go after that.
+    func clearHistory() {
+        finishPendingClear()
+        guard let removed = try? db.clearHistory() else { return }
+        stack.clear()
+        reload()
+        guard !removed.isEmpty else {
+            flash("History is already empty")
+            return
+        }
+        undoableClear = removed
+        let seconds = max(1, settings.clearUndoSeconds)
+        status = "Cleared \(removed.count) clip\(removed.count == 1 ? "" : "s")"
+        statusTask?.cancel()
+        undoTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            self?.finishPendingClear()
+        }
+    }
+
+    func undoClear() {
+        guard let removed = undoableClear else { return }
+        undoTask?.cancel()
+        undoableClear = nil
+        try? db.restore(removed)
+        status = nil
+        flash("Restored \(removed.count) clip\(removed.count == 1 ? "" : "s")")
+        reload()
+    }
+
+    /// Ends the undo window: deletes images no clip uses any more.
+    private func finishPendingClear() {
+        undoTask?.cancel()
+        guard let removed = undoableClear else { return }
+        undoableClear = nil
+        if status?.hasPrefix("Cleared") == true { status = nil }
+        let used = (try? db.imageNamesInUse()) ?? []
+        for name in Set(removed.compactMap(\.imageName)).subtracting(used) { images.delete(name) }
+    }
+
     // MARK: Pinboards
 
     func createPinboard() {
@@ -427,7 +632,9 @@ final class ShelfModel: ObservableObject {
         guard let item = selected else { return }
         let text: String
         switch item {
-        case .clip(let c): text = c.kind == .image ? (c.ocrText ?? "") : c.text
+        case .clip(let c):
+            guard c.kind != .secret else { return }
+            text = c.kind == .image ? (c.ocrText ?? "") : c.text
         case .snippet(let s): text = s.body
         case .secret: return
         }

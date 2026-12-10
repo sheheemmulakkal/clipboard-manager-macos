@@ -2,34 +2,52 @@ import XCTest
 @testable import ClipCore
 
 final class ClassifierTests: XCTestCase {
-    func testProseIsText() {
-        XCTAssertEqual(ContentClassifier.classify("Let’s move the launch review to Thursday, 3pm — I’ll send the updated deck before then."), .text)
-        XCTAssertEqual(ContentClassifier.classify("I think (maybe) we should go; it's fine."), .text)
-        XCTAssertEqual(ContentClassifier.classify("18 Harbour Lane, Unit 4\nBristol BS1 5TX"), .text)
-        XCTAssertEqual(ContentClassifier.classify("123456"), .text)
+    func testKinds() {
+        let cases: [(String, ClipKind)] = [
+            ("https://github.com/x/y", .link),
+            ("www.example.com", .link),
+            ("  https://example.com/a?b=c  ", .link),
+            ("mailto:hello@example.com", .link),
+            ("me@example.com", .email),
+            ("#f97316", .color),
+            ("#fff", .color),
+            ("rgb(1, 2, 3)", .color),
+            ("hsl(39, 87%, 61%)", .color),
+            ("/usr/bin/env", .path),
+            ("~/notes.txt", .path),
+            ("./target/debug/app", .path),
+            ("git status", .shell),
+            ("git rebase -i origin/main", .shell),
+            ("$ cargo build --release", .shell),
+            ("sudo apt install foo", .shell),
+            ("use std::collections::HashSet;", .code),
+            ("fn main() {\n    println!(\"hi\");\n}", .code),
+            ("const x = () => { return 1; };", .code),
+            ("const debounced = useDebounce(query, 250);", .code),
+            ("useEffect(() => {\n  if (!q) return;\n  search(q);\n}, [q]);", .code),
+            ("ghp_abcdefghijklmnopqrstuvwxyz0123", .secret),
+            ("f9c0e003-3d16-4858-a405-e41ca0d1c2b3", .secret),
+            ("sk-proj-AbC123xYz789QwErTy456", .secret),
+            ("Xk9#mP2$vL7qR4!n", .secret),
+            ("analyze this project. I need improvements", .text),
+            ("hello", .text),
+            ("Shairon@p123", .text),
+            ("Meeting at 5pm; bring notes", .text),
+            ("Let’s move the launch review to Thursday, 3pm — I’ll send the updated deck before then.", .text),
+            ("I think (maybe) we should go; it's fine.", .text),
+            ("18 Harbour Lane, Unit 4\nBristol BS1 5TX", .text),
+            ("123456", .text),
+            ("#hashtag", .text),
+            ("see https://example.com for more", .text),
+            ("", .text),
+        ]
+        for (input, kind) in cases {
+            XCTAssertEqual(ContentClassifier.classify(input), kind, input)
+        }
     }
 
-    func testLinks() {
-        XCTAssertEqual(ContentClassifier.classify("https://example.com/path?q=1"), .link)
-        XCTAssertEqual(ContentClassifier.classify("  http://localhost:3000  "), .link)
-        XCTAssertEqual(ContentClassifier.classify("mailto:hello@example.com"), .link)
-        XCTAssertEqual(ContentClassifier.classify("see https://example.com for more"), .text)
-        XCTAssertEqual(ContentClassifier.classify("file:///tmp/x"), .text)
-    }
-
-    func testColors() {
-        XCTAssertEqual(ContentClassifier.classify("#F2B544"), .color)
-        XCTAssertEqual(ContentClassifier.classify("#fb4"), .color)
-        XCTAssertEqual(ContentClassifier.classify("rgb(242, 181, 68)"), .color)
-        XCTAssertEqual(ContentClassifier.classify("hsl(39, 87%, 61%)"), .color)
-        XCTAssertEqual(ContentClassifier.classify("#hashtag"), .text)
-    }
-
-    func testCode() {
-        XCTAssertEqual(ContentClassifier.classify("const debounced = useDebounce(query, 250);"), .code)
-        XCTAssertEqual(ContentClassifier.classify("git rebase -i origin/main"), .code)
-        XCTAssertEqual(ContentClassifier.classify("useEffect(() => {\n  if (!q) return;\n  search(q);\n}, [q]);"), .code)
-        XCTAssertEqual(ContentClassifier.classify("func greet() -> String {\n    return \"hi\"\n}"), .code)
-        XCTAssertEqual(ContentClassifier.classify("Go to the shop."), .text)
+    func testHugeTextIsClassifiedCheaply() {
+        let big = String(repeating: "word ", count: 200_000)
+        XCTAssertEqual(ContentClassifier.classify(big), .text)
     }
 }

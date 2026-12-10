@@ -8,6 +8,10 @@ struct ClipApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var settings = AppSettings.shared
 
+    init() {
+        CommandLineEntry.handle()
+    }
+
     var body: some Scene {
         MenuBarExtra {
             MenuBarContent(env: AppEnvironment.shared, model: AppEnvironment.shared.model, settings: settings)
@@ -19,10 +23,70 @@ struct ClipApp: App {
     }
 }
 
+/// `Clip <command>`: prints help, version or history here, and hands everything else to the
+/// running app. Runs before any window or capture starts.
+enum CommandLineEntry {
+    /// A command to run once this (first) instance has started, e.g. `Clip pause` when Clip wasn't running.
+    nonisolated(unsafe) static var pending: ClipCommand?
+
+    static func handle() {
+        let command: ClipCommand
+        switch ClipCommand.parse(Array(CommandLine.arguments.dropFirst())) {
+        case .success(let c): command = c
+        case .failure(let error):
+            FileHandle.standardError.write(Data("Clip: \(error)\n".utf8))
+            exit(2)
+        }
+
+        switch command {
+        case .help:
+            print(ClipCommand.usage)
+            exit(0)
+        case .version:
+            print("Clip \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")")
+            exit(0)
+        case .list(let limit):
+            do {
+                let db = try AppDatabase.onDisk(at: AppEnvironment.databaseURL)
+                print(ClipCommand.formatList(try db.clips(in: .history, limit: limit), limit: limit), terminator: "")
+                exit(0)
+            } catch {
+                FileHandle.standardError.write(Data("Clip: couldn't read history: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+        default:
+            break
+        }
+
+        // One Clip at a time: a second launch hands its command to the first and leaves.
+        let me = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "app.clip.Clip")
+            .filter { $0.processIdentifier != me && !$0.isTerminated }
+        if !others.isEmpty {
+            CommandRelay.send((command == .start ? ClipCommand.show : command).url!)
+            exit(0)
+        }
+
+        switch command {
+        case .quit, .reload:
+            FileHandle.standardError.write(Data("Clip isn't running.\n".utf8))
+            exit(1)
+        case .start:
+            break
+        default:
+            pending = command
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated {
             AppEnvironment.shared.start()
+            if let command = CommandLineEntry.pending {
+                CommandLineEntry.pending = nil
+                AppEnvironment.shared.run(command)
+            }
         }
     }
 
@@ -31,6 +95,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppEnvironment.shared.shelf.show()
         }
         return false
+    }
+
+    /// clip://show, clip://toggle, clip://pause, clip://note?text=… (for Shortcuts, Raycast, scripts).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        MainActor.assumeIsolated {
+            for url in urls {
+                if let command = ClipCommand.from(url: url) { AppEnvironment.shared.run(command) }
+            }
+        }
     }
 }
 
@@ -60,15 +133,28 @@ struct MenuBarContent: View {
         Divider()
 
         Toggle("Pause Capture", isOn: $settings.paused)
+        Toggle("Keep Shelf Open", isOn: $settings.keepOpen)
         Toggle(model.stackEnabled ? "Paste Stack (\(model.stack.count) queued)" : "Paste Stack", isOn: $model.stackEnabled)
         if model.stackEnabled {
             Button("Paste Next from Stack") { env.pasteNextFromStack() }
                 .globalKeyboardShortcut(.pasteNextFromStack)
                 .disabled(model.stack.isEmpty)
         }
+        Button("Clear History") {
+            env.clearHistory()
+            env.shelf.show()
+        }
 
         Divider()
 
+        Menu("More") {
+            Button("Export History…") { env.exportArchive() }
+            Button("Import History…") { env.importArchive() }
+            Divider()
+            Button("Show Data Folder") { NSWorkspace.shared.activateFileViewerSelecting([env.dataDirectory]) }
+            Button("Show Log") { NSWorkspace.shared.activateFileViewerSelecting([Log.url]) }
+            Button("Restart Clip") { env.run(.reload) }
+        }
         Button("Settings…") { env.openSettings() }
             .keyboardShortcut(",")
         Button("Quit Clip") { NSApp.terminate(nil) }
@@ -78,9 +164,11 @@ struct MenuBarContent: View {
     private func menuTitle(for clip: Clip) -> String {
         let base: String
         switch clip.kind {
-        case .image: base = "Image" + (clip.sourceName.map { " from \($0)" } ?? "")
+        case .image: base = clip.displayTitle + (clip.sourceName.map { " from \($0)" } ?? "")
         case .file: base = clip.text
-        default: base = clip.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        case .secret: base = (clip.label ?? "Secret") + " " + ClipCardView.masked(clip.text)
+        default:
+            base = clip.label ?? clip.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
         }
         return base.count > 48 ? String(base.prefix(47)) + "…" : base
     }

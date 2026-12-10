@@ -3,18 +3,50 @@ import GRDB
 
 /// What a clip holds. Decided once, when the clip is captured.
 public enum ClipKind: String, Codable, CaseIterable, Sendable {
-    case text, link, color, code, image, file
+    case text, link, email, path, shell, code, color, secret, image, file
 
     public var label: String {
         switch self {
         case .text: "Text"
         case .link: "Link"
-        case .color: "Color"
+        case .email: "Email"
+        case .path: "Path"
+        case .shell: "Shell"
         case .code: "Code"
+        case .color: "Color"
+        case .secret: "Secret"
         case .image: "Image"
         case .file: "File"
         }
     }
+
+    /// Kinds whose content is text the user can edit and paste as text.
+    public var isTextual: Bool { self != .image && self != .file }
+}
+
+/// The eight colours a clip can be tinted with.
+public enum ClipColor: String, Codable, CaseIterable, Sendable {
+    case red, orange, yellow, green, teal, blue, purple, pink
+
+    public var hex: String {
+        switch self {
+        case .red: "#E5484D"
+        case .orange: "#F76B15"
+        case .yellow: "#F2B544"
+        case .green: "#30A46C"
+        case .teal: "#12A594"
+        case .blue: "#3E63DD"
+        case .purple: "#8E4EC6"
+        case .pink: "#D6409F"
+        }
+    }
+
+    public var name: String { rawValue.capitalized }
+}
+
+/// Labels offered before the user has made any of their own.
+public enum ClipTags {
+    public static let suggested = ["Work", "Personal", "Security", "Ideas", "Snippets"]
 }
 
 /// One item of clipboard history.
@@ -38,14 +70,37 @@ public struct Clip: Identifiable, Hashable, Codable, Sendable, FetchableRecord, 
     public var pinned: Bool
     public var pinboardID: Int64?
     public var useCount: Int
+    /// A title the user gave the clip.
+    public var label: String?
+    /// One tag, shown as a pill and offered as a filter.
+    public var tag: String?
+    /// Tint colour, a `ClipColor` raw value.
+    public var colorName: String?
+    /// Longer text the user attached (searchable).
+    public var note: String?
+    /// The formatted version of copied text: its pasteboard type (RTF or HTML) and bytes.
+    public var richType: String?
+    public var richData: Data?
+    public var pixelWidth: Int?
+    public var pixelHeight: Int?
 
     public init(
         id: Int64? = nil, kind: ClipKind, text: String, ocrText: String? = nil,
         filePaths: String? = nil, imageName: String? = nil,
         sourceBundleID: String? = nil, sourceName: String? = nil,
         contentHash: String, createdAt: Date = Date(), pinned: Bool = false,
-        pinboardID: Int64? = nil, useCount: Int = 0
+        pinboardID: Int64? = nil, useCount: Int = 0,
+        label: String? = nil, tag: String? = nil, colorName: String? = nil, note: String? = nil,
+        richType: String? = nil, richData: Data? = nil, pixelWidth: Int? = nil, pixelHeight: Int? = nil
     ) {
+        self.label = label
+        self.tag = tag
+        self.colorName = colorName
+        self.note = note
+        self.richType = richType
+        self.richData = richData
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
         self.id = id
         self.kind = kind
         self.text = text
@@ -73,6 +128,26 @@ public struct Clip: Identifiable, Hashable, Codable, Sendable, FetchableRecord, 
 
     /// Whether the clip has survived as more than history: pinned or on a pinboard.
     public var isKept: Bool { pinned || pinboardID != nil }
+
+    public var color: ClipColor? { colorName.flatMap(ClipColor.init(rawValue:)) }
+
+    /// Screenshots come from macOS's screenshot tools.
+    public var isScreenshot: Bool {
+        kind == .image && (sourceBundleID?.hasPrefix("com.apple.screencapture") == true
+            || sourceBundleID == "com.apple.screenshot.launcher")
+    }
+
+    /// The user's label, or the kind ("Screenshot" for screenshots).
+    public var displayTitle: String {
+        if let label, !label.trimmingCharacters(in: .whitespaces).isEmpty { return label }
+        return isScreenshot ? "Screenshot" : kind.label
+    }
+
+    /// "2880 × 1800 · PNG" for images.
+    public var dimensionsText: String? {
+        guard let pixelWidth, let pixelHeight else { return nil }
+        return "\(pixelWidth) × \(pixelHeight) · PNG"
+    }
 }
 
 /// A named collection of clips, shown as its own tab.

@@ -4,22 +4,29 @@ import ClipCore
 
 /// What gets written to the pasteboard when a clip is pasted or copied.
 enum PastePayload {
-    case text(String)
+    /// Text, with its formatted copy (RTF or HTML) when it had one.
+    case text(String, rich: RichText?)
     case secret(String)
     case files([URL])
     case image(URL)
+
+    static func plain(_ string: String) -> PastePayload { .text(string, rich: nil) }
 }
 
 /// Writes to the pasteboard and types ⌘V into the frontmost app.
 @MainActor
 enum Paster {
     /// Puts `payload` on the general pasteboard, marked as Clip's own so it isn't recorded again.
-    static func write(_ payload: PastePayload) {
+    /// `plain` drops the formatted copy, so the text takes the style of where it lands.
+    static func write(_ payload: PastePayload, plain: Bool = false) {
         let pb = NSPasteboard.general
         pb.clearContents()
         switch payload {
-        case .text(let string):
+        case .text(let string, let rich):
             pb.setString(string, forType: .string)
+            if !plain, let rich {
+                pb.setData(rich.data, forType: NSPasteboard.PasteboardType(rich.type))
+            }
         case .secret(let string):
             pb.setString(string, forType: .string)
             pb.setString("", forType: PasteboardReader.concealedType)
@@ -63,8 +70,8 @@ enum Paster {
     /// shelf has gone and focus is back where the user was typing.
     /// Returns false when Accessibility access is missing (the payload is still copied).
     @discardableResult
-    static func paste(_ payload: PastePayload) -> Bool {
-        write(payload)
+    static func paste(_ payload: PastePayload, plain: Bool = false) -> Bool {
+        write(payload, plain: plain)
         guard isTrusted else {
             requestTrust()
             return false

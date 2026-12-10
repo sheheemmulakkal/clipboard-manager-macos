@@ -9,14 +9,30 @@ public enum CapturedContent: Equatable, Sendable {
     case files([URL])
 }
 
+/// The formatted version of copied text, kept so pasting can preserve styling.
+public struct RichText: Equatable, Sendable {
+    public var type: String
+    public var data: Data
+
+    public init(type: String, data: Data) {
+        self.type = type
+        self.data = data
+    }
+
+    /// Formatted copies over this size keep only their plain text.
+    public static let maxBytes = 2_000_000
+}
+
 public struct PasteboardCapture: Equatable, Sendable {
     public var content: CapturedContent
     /// Marked concealed by the app that copied it (password managers do this).
     public var isConcealed: Bool
+    public var rich: RichText?
 
-    public init(content: CapturedContent, isConcealed: Bool) {
+    public init(content: CapturedContent, isConcealed: Bool, rich: RichText? = nil) {
         self.content = content
         self.isConcealed = isConcealed
+        self.rich = rich
     }
 }
 
@@ -44,7 +60,16 @@ public enum PasteboardReader {
         }
         if let string = pasteboard.string(forType: .string),
            !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return PasteboardCapture(content: .text(string), isConcealed: concealed)
+            var rich: RichText?
+            if !concealed {
+                for type in [NSPasteboard.PasteboardType.rtf, .html] {
+                    if let data = pasteboard.data(forType: type), !data.isEmpty, data.count <= RichText.maxBytes {
+                        rich = RichText(type: type.rawValue, data: data)
+                        break
+                    }
+                }
+            }
+            return PasteboardCapture(content: .text(string), isConcealed: concealed, rich: rich)
         }
         if !concealed {
             for type in [NSPasteboard.PasteboardType.png, .tiff] {
@@ -67,6 +92,24 @@ public enum ContentHash {
     }
 }
 
+/// Size limits for what gets recorded.
+public struct IngestLimits: Sendable {
+    /// Text longer than this many UTF-8 bytes is not recorded.
+    public var maxTextBytes: Int
+    /// Images whose longer side exceeds this many pixels are not recorded.
+    public var maxImageSide: Int
+
+    public init(maxTextBytes: Int = 1_048_576, maxImageSide: Int = 8192) {
+        self.maxTextBytes = maxTextBytes
+        self.maxImageSide = maxImageSide
+    }
+}
+
+public enum IngestError: Error, Equatable {
+    case tooLarge
+    case unreadableImage
+}
+
 /// Turns captures into saved clips: classifies text, stores images on disk, de-duplicates.
 public final class ClipIngestor: Sendable {
     public let database: AppDatabase
@@ -78,14 +121,18 @@ public final class ClipIngestor: Sendable {
     }
 
     @discardableResult
-    public func ingest(_ content: CapturedContent, source: SourceApp, date: Date = Date()) throws -> Clip {
+    public func ingest(_ content: CapturedContent, source: SourceApp, rich: RichText? = nil,
+                       limits: IngestLimits = IngestLimits(), date: Date = Date()) throws -> Clip {
         switch content {
         case .text(let string):
+            guard string.utf8.count <= limits.maxTextBytes else { throw IngestError.tooLarge }
             let kind = ContentClassifier.classify(string)
-            let text = kind == .text || kind == .code ? string : string.trimmingCharacters(in: .whitespacesAndNewlines)
-            return try database.saveClip(ClipDraft(
-                kind: kind, text: text, source: source,
-                contentHash: ContentHash.of("t", text), date: date))
+            let keepsLayout: Set<ClipKind> = [.text, .code]
+            let text = keepsLayout.contains(kind) ? string : string.trimmingCharacters(in: .whitespacesAndNewlines)
+            var draft = ClipDraft(kind: kind, text: text, source: source,
+                                  contentHash: ContentHash.of("t", text), date: date)
+            draft.rich = keepsLayout.contains(kind) ? rich : nil
+            return try database.saveClip(draft)
 
         case .files(let urls):
             let paths = urls.map(\.path).joined(separator: "\n")
@@ -97,12 +144,18 @@ public final class ClipIngestor: Sendable {
         case .image(let data):
             let hash = ContentHash.of(data)
             let name = String(hash.prefix(32))
-            if !images.exists(name) {
-                try images.save(data, name: name)
+            let size: CGSize
+            if images.exists(name), let known = images.pixelSize(of: name) {
+                size = known
+            } else {
+                guard let rep = NSBitmapImageRep(data: data) else { throw IngestError.unreadableImage }
+                guard max(rep.pixelsWide, rep.pixelsHigh) <= limits.maxImageSide else { throw IngestError.tooLarge }
+                size = try images.save(rep, name: name)
             }
-            return try database.saveClip(ClipDraft(
-                kind: .image, text: "", imageName: name, source: source,
-                contentHash: "i:" + hash, date: date))
+            var draft = ClipDraft(kind: .image, text: "", imageName: name, source: source,
+                                  contentHash: "i:" + hash, date: date)
+            draft.pixelSize = (Int(size.width), Int(size.height))
+            return try database.saveClip(draft)
         }
     }
 }

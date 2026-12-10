@@ -114,6 +114,100 @@ final class StoreTests: XCTestCase {
         XCTAssertTrue(try db.snippets().isEmpty)
     }
 
+    func testDetailsTagsAndSearch() throws {
+        let a = try ingestor.ingest(.text("quarterly numbers"), source: .unknown)
+        let b = try ingestor.ingest(.text("dinner plans"), source: .unknown)
+        try db.updateDetails(clipID: a.id!, label: "Q3 report", tag: "Work", colorName: "blue", note: "send to finance")
+        try db.updateDetails(clipID: b.id!, label: "  ", tag: "Personal", colorName: nil, note: nil)
+        let saved = try XCTUnwrap(try db.clip(id: a.id!))
+        XCTAssertEqual(saved.displayTitle, "Q3 report")
+        XCTAssertEqual(saved.color, .blue)
+        XCTAssertNil(try db.clip(id: b.id!)?.label, "blank label is cleared")
+        XCTAssertEqual(try db.clips(in: .history, matching: "finance").map(\.id), [a.id], "notes are searchable")
+        XCTAssertEqual(try db.clips(in: .history, matching: "report").map(\.id), [a.id], "labels are searchable")
+        XCTAssertEqual(try db.clips(in: .history, tag: "Personal").map(\.id), [b.id])
+        XCTAssertEqual(Set(try db.tags()), ["Work", "Personal"])
+    }
+
+    func testKindFilter() throws {
+        _ = try ingestor.ingest(.text("hello"), source: .unknown)
+        let link = try ingestor.ingest(.text("https://example.com"), source: .unknown)
+        let shell = try ingestor.ingest(.text("git status"), source: .unknown)
+        XCTAssertEqual(try db.clips(in: .history, kinds: [.link]).map(\.id), [link.id])
+        XCTAssertEqual(Set(try db.clips(in: .history, kinds: [.code, .shell]).map(\.id)), [shell.id])
+    }
+
+    func testEditTextReclassifiesAndMerges() throws {
+        let a = try ingestor.ingest(.text("draft text"), source: .unknown, rich: RichText(type: "public.rtf", data: Data("{\\rtf1}".utf8)))
+        XCTAssertNotNil(a.richData)
+        let dup = try ingestor.ingest(.text("https://example.com"), source: .unknown)
+        try db.updateText(clipID: a.id!, text: "https://example.com")
+        let edited = try XCTUnwrap(try db.clip(id: a.id!))
+        XCTAssertEqual(edited.kind, .link)
+        XCTAssertNil(edited.richData, "formatted copy no longer matches")
+        XCTAssertNil(try db.clip(id: dup.id!), "the duplicate is merged away")
+    }
+
+    func testClearHistoryCanBeUndone() throws {
+        let a = try ingestor.ingest(.text("one"), source: .unknown)
+        let pinned = try ingestor.ingest(.text("two"), source: .unknown)
+        try db.setPinned(true, clipID: pinned.id!)
+        let removed = try db.clearHistory()
+        XCTAssertEqual(removed.map(\.id), [a.id])
+        XCTAssertEqual(try db.clips(in: .history).map(\.text), ["two"])
+        try db.restore(removed)
+        XCTAssertEqual(Set(try db.clips(in: .history).map(\.text)), ["one", "two"])
+        try db.restore(removed)  // restoring twice is harmless
+        XCTAssertEqual(try db.clipCount(), 2)
+    }
+
+    func testLimitsAndImageSize() throws {
+        XCTAssertThrowsError(try ingestor.ingest(.text(String(repeating: "x", count: 20)), source: .unknown,
+                                                 limits: IngestLimits(maxTextBytes: 10, maxImageSide: 100))) {
+            XCTAssertEqual($0 as? IngestError, .tooLarge)
+        }
+        XCTAssertThrowsError(try ingestor.ingest(.image(Self.pngData()), source: .unknown,
+                                                 limits: IngestLimits(maxTextBytes: 10, maxImageSide: 4)))
+        let img = try ingestor.ingest(.image(Self.pngData()), source: SourceApp(bundleID: "com.apple.screencaptureui", name: "Screenshot"))
+        XCTAssertEqual(img.dimensionsText, "8 × 6 · PNG")
+        XCTAssertEqual(img.displayTitle, "Screenshot")
+        XCTAssertEqual(try db.imageNamesInUse(), [img.imageName!])
+    }
+
+    func testOrphanImagesAreRemoved() throws {
+        let img = try ingestor.ingest(.image(Self.pngData()), source: .unknown)
+        try images.save(Self.pngData(width: 3), name: "orphan")
+        XCTAssertEqual(images.storedNames(), [img.imageName!, "orphan"])
+        XCTAssertEqual(images.removeOrphans(keeping: try db.imageNamesInUse()), 1)
+        XCTAssertEqual(images.storedNames(), [img.imageName!])
+    }
+
+    func testArchiveRoundTrip() throws {
+        let board = try db.createPinboard(named: "Launch kit")
+        let a = try ingestor.ingest(.text("keep this"), source: slack)
+        try db.setPinboard(board.id, clipID: a.id!)
+        try db.updateDetails(clipID: a.id!, label: "Keeper", tag: "Work", colorName: "green", note: nil)
+        _ = try ingestor.ingest(.image(Self.pngData()), source: .unknown)
+        _ = try db.addNote("Idea\n- [ ] try it")
+        _ = try db.saveSnippet(Snippet(title: "Sig", body: "Thanks"))
+        let data = try db.exportArchive(images: images)
+
+        let otherDB = try AppDatabase.inMemory()
+        let otherDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: otherDir) }
+        let otherImages = try ImageStore(directory: otherDir)
+        let result = try otherDB.importArchive(data, images: otherImages)
+        XCTAssertEqual(result, ClipArchive.ImportResult(clips: 2, snippets: 1, notes: 1, pinboards: 1))
+        let boards = try otherDB.pinboards()
+        XCTAssertEqual(boards.map(\.name), ["Launch kit"])
+        let kept = try otherDB.clips(in: .pinboard(boards[0].id!))
+        XCTAssertEqual(kept.map(\.displayTitle), ["Keeper"])
+        XCTAssertEqual(otherImages.storedNames().count, 1)
+
+        let again = try otherDB.importArchive(data, images: otherImages)
+        XCTAssertEqual(again, ClipArchive.ImportResult(), "importing twice adds nothing")
+    }
+
     func testPasteStackOrder() {
         var stack = PasteStack()
         stack.push(1); stack.push(2); stack.push(3); stack.push(1)
@@ -123,8 +217,8 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(stack.count, 2)
     }
 
-    static func pngData() -> Data {
-        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 6, bitsPerSample: 8,
+    static func pngData(width: Int = 8) -> Data {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 6, bitsPerSample: 8,
                                    samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
         return rep.representation(using: .png, properties: [:])!

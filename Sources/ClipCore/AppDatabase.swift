@@ -82,6 +82,43 @@ public final class AppDatabase: Sendable {
             }
         }
 
+        // Labels, tags, colours, notes on clips; formatted text; image sizes.
+        migrator.registerMigration("v2") { db in
+            try db.alter(table: "clip") { t in
+                t.add(column: "label", .text)
+                t.add(column: "tag", .text)
+                t.add(column: "colorName", .text)
+                t.add(column: "note", .text)
+                t.add(column: "richType", .text)
+                t.add(column: "richData", .blob)
+                t.add(column: "pixelWidth", .integer)
+                t.add(column: "pixelHeight", .integer)
+            }
+            try db.dropFTS5SynchronizationTriggers(forTable: "clip_ft")
+            try db.drop(table: "clip_ft")
+            try db.create(virtualTable: "clip_ft", using: FTS5()) { t in
+                t.synchronize(withTable: "clip")
+                t.tokenizer = .unicode61()
+                t.column("text")
+                t.column("ocrText")
+                t.column("sourceName")
+                t.column("label")
+                t.column("tag")
+                t.column("note")
+            }
+        }
+
         return migrator
+    }
+
+    /// Makes the data folder and its files private to the user (0700 / 0600).
+    public static func restrictPermissions(of directory: URL) {
+        let fm = FileManager.default
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        for item in items {
+            let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            try? fm.setAttributes([.posixPermissions: isDir ? 0o700 : 0o600], ofItemAtPath: item.path)
+        }
     }
 }

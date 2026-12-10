@@ -16,14 +16,37 @@ public final class ImageStore: Sendable {
     public func thumbnailURL(for name: String) -> URL { directory.appendingPathComponent(name + "_t.png") }
     public func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: url(for: name).path) }
 
-    public func save(_ data: Data, name: String) throws {
-        guard let rep = NSBitmapImageRep(data: data), let png = rep.representation(using: .png, properties: [:]) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
+    @discardableResult
+    public func save(_ data: Data, name: String) throws -> CGSize {
+        guard let rep = NSBitmapImageRep(data: data) else { throw CocoaError(.fileWriteUnknown) }
+        return try save(rep, name: name)
+    }
+
+    /// Writes the image and its thumbnail, private to the user. Returns its pixel size.
+    @discardableResult
+    public func save(_ rep: NSBitmapImageRep, name: String) throws -> CGSize {
+        guard let png = rep.representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
         try png.write(to: url(for: name), options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url(for: name).path)
         if let thumb = Self.thumbnail(of: rep) {
             try thumb.write(to: thumbnailURL(for: name), options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: thumbnailURL(for: name).path)
         }
+        return CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+    }
+
+    /// Names of every stored image (without extension), thumbnails excluded.
+    public func storedNames() -> Set<String> {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return Set(files.filter { $0.hasSuffix(".png") && !$0.hasSuffix("_t.png") }.map { String($0.dropLast(4)) })
+    }
+
+    /// Deletes stored images no clip refers to any more. Returns how many were removed.
+    @discardableResult
+    public func removeOrphans(keeping used: Set<String>) -> Int {
+        let orphans = storedNames().subtracting(used)
+        orphans.forEach(delete)
+        return orphans.count
     }
 
     /// Pixel size of the stored image.

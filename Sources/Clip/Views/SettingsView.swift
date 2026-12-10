@@ -8,11 +8,12 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }
+            AppearanceSettings().tabItem { Label("Appearance", systemImage: "paintbrush") }
             PrivacySettings().tabItem { Label("Privacy", systemImage: "hand.raised") }
             SnippetSettings().tabItem { Label("Snippets", systemImage: "text.quote") }
         }
         .padding(.top, 28)
-        .frame(width: 620, height: 520)
+        .frame(width: 640, height: 580)
     }
 }
 
@@ -47,10 +48,45 @@ private struct GeneralSettings: View {
                     Text("30 days").tag(30)
                     Text("90 days").tag(90)
                 }
-                Text("Pinned clips and pinboards are always kept.").font(.caption).foregroundStyle(.secondary)
+                Picker("Skip text larger than", selection: $settings.maxTextKB) {
+                    Text("256 KB").tag(256)
+                    Text("1 MB").tag(1024)
+                    Text("5 MB").tag(5120)
+                    Text("20 MB").tag(20480)
+                }
+                Picker("Skip images larger than", selection: $settings.maxImageSide) {
+                    Text("4K (3840 px)").tag(3840)
+                    Text("8K (8192 px)").tag(8192)
+                    Text("Any size").tag(0)
+                }
+                Picker("Undo “Clear History” for", selection: $settings.clearUndoSeconds) {
+                    Text("5 seconds").tag(5)
+                    Text("10 seconds").tag(10)
+                    Text("30 seconds").tag(30)
+                }
+                Text("Pinned clips and pinboards are always kept. Copying something again moves it to the front.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Shelf") {
+                Toggle("Type 1–9 to paste right after opening", isOn: $settings.digitsPaste)
+                Toggle("Keep the shelf open after pasting", isOn: $settings.keepOpen)
+                Text("⌥1–9 pastes at any time. ⌘K or / searches instead, so digits go into the search.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Startup") {
                 Toggle("Open Clip at login", isOn: Binding(get: { settings.launchAtLogin }, set: { settings.launchAtLogin = $0 }))
+            }
+            Section("Command line") {
+                LabeledContent("Install") {
+                    Button("Copy Command") {
+                        let exe = Bundle.main.executableURL?.path ?? "/Applications/Clip.app/Contents/MacOS/Clip"
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString("mkdir -p ~/.local/bin && ln -sf '\(exe)' ~/.local/bin/clip", forType: .string)
+                        NSPasteboard.general.setString("1", forType: PasteboardReader.ownType)
+                    }
+                }
+                Text("Paste it in Terminal, then use clip toggle, clip pause, clip list -n 5, clip note \"…\". Links like clip://toggle work from Shortcuts and launchers.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Pasting") {
                 HStack {
@@ -69,6 +105,45 @@ private struct GeneralSettings: View {
         }
         .formStyle(.grouped)
         .onReceive(timer) { _ in trusted = Paster.isTrusted }
+    }
+}
+
+// MARK: - Appearance
+
+private struct AppearanceSettings: View {
+    @EnvironmentObject var settings: AppSettings
+
+    var body: some View {
+        Form {
+            Section("Look") {
+                Picker("Theme", selection: $settings.theme) {
+                    ForEach(AppTheme.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                LabeledContent("Accent") {
+                    HStack(spacing: 8) {
+                        ForEach(AccentChoice.allCases) { choice in
+                            Button { settings.accent = choice.rawValue } label: {
+                                Circle().fill(Color(hex: choice.hex)).frame(width: 20, height: 20)
+                                    .overlay(Circle().strokeBorder(settings.accent == choice.rawValue ? Color.primary : .clear, lineWidth: 2).padding(-3))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(choice.rawValue.capitalized)
+                            .accessibilityAddTraits(settings.accent == choice.rawValue ? .isSelected : [])
+                        }
+                    }
+                }
+            }
+            Section("Shelf") {
+                Picker("Card size", selection: $settings.shelfSize) {
+                    ForEach(ShelfSize.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                Toggle("Show when each clip was copied", isOn: $settings.showTimestamps)
+                Text("The shelf opens on the screen under the pointer.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 
@@ -94,6 +169,8 @@ private struct PrivacySettings: View {
                 Button("Show Data Folder in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([env.dataDirectory])
                 }
+                Text("History and images are readable only by your user account.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Capture") {
                 Toggle("Pause capture", isOn: $settings.paused)
@@ -126,12 +203,20 @@ private struct PrivacySettings: View {
                 }
                 Button("Add App…", action: addApp)
             }
+            Section("Backup") {
+                HStack {
+                    Button("Export History…") { env.exportArchive() }
+                    Button("Import History…") { env.importArchive() }
+                }
+                Text("A JSON file on this Mac, for moving to a new Mac. Passwords held in memory are never included. The file isn't encrypted.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section {
                 Button("Clear History…", role: .destructive) { confirmClear = true }
                     .confirmationDialog("Clear clipboard history?", isPresented: $confirmClear) {
                         Button("Clear History", role: .destructive) { env.clearHistory() }
                     } message: {
-                        Text("Pinned clips, pinboards, snippets and notes are kept.")
+                        Text("Pinned clips, pinboards, snippets and notes are kept. You can undo from the shelf for a few seconds.")
                     }
             }
         }
