@@ -46,8 +46,9 @@ clip list -n 5
 ## Install
 
 1. Download `Clip-<version>.dmg` from Releases, open it and drag Clip to Applications.
-2. Open Clip. It lives in the menu bar (no Dock icon).
-3. Allow **Accessibility** when asked (System Settings → Privacy & Security → Accessibility), so Clip can paste for you. Without it, Clip copies the clip and you press ⌘V.
+2. Open Clip. macOS says it can't check Clip for malicious software, because Clip isn't notarized by Apple (that needs a paid developer account). Click **Done**, then go to System Settings → Privacy & Security, scroll down and click **Open Anyway** next to Clip. You only do this once.
+   You can check the download first: `shasum -a 256 Clip-<version>.dmg` should match the `.sha256` file in the release.
+3. Clip lives in the menu bar (no Dock icon). Allow **Accessibility** when asked (System Settings → Privacy & Security → Accessibility), so Clip can paste for you. Without it, Clip copies the clip and you press ⌘V. Updates are signed with the same certificate, so the permission carries over.
 
 Requires macOS 14 or later. Clip makes no network connections.
 
@@ -77,16 +78,24 @@ Clip needs **Accessibility** access to press ⌘V for you. Local builds are ad-h
 
 ## Release
 
-`scripts/release.sh` tests, builds the Release configuration with the hardened runtime, signs it with your Developer ID, notarizes and staples the app and a disk image, and writes `dist/Clip-<version>.dmg` with its SHA-256. It needs an Apple Developer account:
+`scripts/release.sh` tests, builds the Release configuration, signs it, and writes `dist/Clip-<version>.dmg` and `.zip`, each with a SHA-256 file. Bump `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.yml`, add a CHANGELOG entry and commit first.
+
+**Without an Apple Developer account** (the default), it signs with your own certificate:
+
+1. Once: Keychain Access → Certificate Assistant → Create a Certificate… Name `Clip Local Signing`, Identity Type **Self-Signed Root**, Certificate Type **Code Signing**.
+2. Back it up: in Keychain Access, right-click the certificate → Export, as a password-protected `.p12`, stored somewhere safe and never in this repo. Every release must be signed with this same certificate; with a new one, everyone has to grant Accessibility again.
+3. `scripts/release.sh`
+
+**With an Apple Developer account**, it uses Developer ID and notarizes, so there's no warning on first open:
 
 ```sh
 xcrun notarytool store-credentials clip-notary --apple-id YOU@example.com --team-id TEAMID
 DEVELOPER_ID="Developer ID Application: Your Name (TEAMID)" NOTARY_PROFILE=clip-notary scripts/release.sh
 ```
 
-Bump `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.yml` and add a CHANGELOG entry first. CI (`.github/workflows/ci.yml`) builds and tests every push.
+Moving from the local certificate to Developer ID changes the signature, so users grant Accessibility once more.
 
-Data lives in `~/Library/Application Support/Clip` (a damaged database is set aside and a fresh one started; image files no clip uses are cleaned up at launch). The log is `~/Library/Logs/Clip/clip.log`, with the previous run's beside it; it never contains clipboard contents. Set `CLIP_DEBUG=1` to log each clipboard change.
+CI (`.github/workflows/ci.yml`) builds and tests every push.
 
 ## Layout
 
