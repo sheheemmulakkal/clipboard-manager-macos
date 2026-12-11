@@ -59,7 +59,12 @@ extension AppDatabase {
         let archive = try decoder.decode(ClipArchive.self, from: data)
         guard archive.format == "clip-archive" else { throw CocoaError(.fileReadCorruptFile) }
 
-        for item in archive.clips {
+        // Image clips need a valid name and their image; others in the file are skipped.
+        let clips = archive.clips.filter { item in
+            guard let name = item.clip.imageName else { return item.clip.kind != .image }
+            return ImageStore.isValidName(name) && (item.image != nil || images.exists(name))
+        }
+        for item in clips {
             if let name = item.clip.imageName, let png = item.image, !images.exists(name) {
                 try images.save(png, name: name)
             }
@@ -75,7 +80,7 @@ extension AppDatabase {
                 boardIDs[board.name] = copy.id
                 result.pinboards += 1
             }
-            for item in archive.clips {
+            for item in clips {
                 var clip = item.clip
                 clip.id = nil
                 clip.pinboardID = item.pinboardName.flatMap { boardIDs[$0] }

@@ -225,7 +225,7 @@ final class ShelfController: NSObject, NSWindowDelegate {
             if command { return false }
             model.pasteSelected(plain: shift || option)
             return true
-        case Key.delete where command:
+        case Key.delete where command && model.query.isEmpty:
             model.deleteSelected()
             return true
         case Key.forwardDelete where model.query.isEmpty:

@@ -12,8 +12,17 @@ public final class ImageStore: Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
-    public func url(for name: String) -> URL { directory.appendingPathComponent(name + ".png") }
-    public func thumbnailURL(for name: String) -> URL { directory.appendingPathComponent(name + "_t.png") }
+    public func url(for name: String) -> URL { directory.appendingPathComponent(Self.safe(name) + ".png") }
+    public func thumbnailURL(for name: String) -> URL { directory.appendingPathComponent(Self.safe(name) + "_t.png") }
+
+    /// Stored names are hashes; this keeps any other name (say, from an imported file) inside the folder.
+    public static func isValidName(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 64 && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+    }
+
+    private static func safe(_ name: String) -> String {
+        isValidName(name) ? name : "invalid-" + ContentHash.of(Data(name.utf8)).prefix(16)
+    }
     public func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: url(for: name).path) }
 
     @discardableResult

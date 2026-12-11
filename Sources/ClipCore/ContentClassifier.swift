@@ -51,11 +51,12 @@ public enum ContentClassifier {
         "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "sk-", "xoxb-", "xoxp-", "AKIA", "-----BEGIN",
     ]
 
-    /// API tokens, key material, UUIDs, long hex strings and long mixed-case passwords.
+    /// API tokens, key material and long mixed-case passwords. UUIDs and hex hashes (git
+    /// commits, checksums) are everyday copies, so they are not treated as secrets.
     public static func isSecret(_ t: String, singleToken: Bool) -> Bool {
         if secretPrefixes.contains(where: t.hasPrefix) { return true }
         guard singleToken else { return false }
-        if isUUID(t) || (t.count >= 32 && t.allSatisfy(\.isHexDigit)) { return true }
+        if isUUID(t) || t.allSatisfy(\.isHexDigit) { return false }
         guard (16...128).contains(t.count) else { return false }
         return t.contains(where: { $0.isASCII && $0.isLowercase })
             && t.contains(where: { $0.isASCII && $0.isUppercase })

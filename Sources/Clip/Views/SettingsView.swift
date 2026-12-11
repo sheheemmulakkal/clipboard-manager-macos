@@ -176,6 +176,9 @@ private struct PrivacySettings: View {
                 Toggle("Pause capture", isOn: $settings.paused)
                 Toggle("Find text in copied images", isOn: $settings.ocrEnabled)
                 Toggle("Show passwords from password managers", isOn: $settings.captureSecrets)
+                Toggle("Save keys and tokens to history", isOn: $settings.saveDetectedSecrets)
+                Text("Off: copies that look like API keys, private keys or passwords are treated like password-manager copies: hidden, kept in memory only, and forgotten.")
+                    .font(.caption).foregroundStyle(.secondary)
                 if settings.captureSecrets {
                     Picker("Forget them after", selection: $settings.secretLifetime) {
                         Text("30 seconds").tag(30)

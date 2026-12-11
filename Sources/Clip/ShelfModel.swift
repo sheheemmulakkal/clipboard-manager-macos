@@ -166,6 +166,8 @@ final class ShelfModel: ObservableObject {
     private var statusTask: Task<Void, Never>?
     private var noteSaveTask: Task<Void, Never>?
     private var undoTask: Task<Void, Never>?
+    /// The open note's body as last written to the database.
+    private var savedNoteBody = ""
 
     init(db: AppDatabase, images: ImageStore, settings: AppSettings) {
         self.db = db
@@ -206,7 +208,8 @@ final class ShelfModel: ObservableObject {
             }
             notes = try db.notes(matching: query)
             recent = try db.clips(in: .history, limit: 6)
-            if let editingNoteID, !notes.contains(where: { $0.id == editingNoteID }), query.isEmpty {
+            if let editingNoteID, !notes.contains(where: { $0.id == editingNoteID }), query.isEmpty,
+               (try? db.notes().contains(where: { $0.id == editingNoteID })) != true {
                 self.editingNoteID = nil
             }
         } catch {
@@ -280,7 +283,13 @@ final class ShelfModel: ObservableObject {
     private func tickSecrets() {
         now = Date()
         let before = secrets.count
+        let expired = secrets.filter { $0.expiresAt <= now }
         secrets.removeAll { $0.expiresAt <= now }
+        // An expired password still sitting on the clipboard is wiped from it too.
+        let pasteboard = NSPasteboard.general
+        if let current = pasteboard.string(forType: .string), expired.contains(where: { $0.value == current }) {
+            pasteboard.clearContents()
+        }
         if secrets.count != before { reload() }
         if secrets.isEmpty {
             secretTimer?.invalidate()
@@ -290,12 +299,20 @@ final class ShelfModel: ObservableObject {
 
     // MARK: Paste
 
+    /// Lists hold previews (long text cut, no formatted copy). This loads the whole clip.
+    func full(_ clip: Clip) -> Clip {
+        guard let id = clip.id, let loaded = try? db.clip(id: id) else { return clip }
+        return loaded
+    }
+
     func payload(for item: ShelfItem) -> PastePayload? {
         switch item {
-        case .clip(let c):
+        case .clip(let preview):
+            let c = full(preview)
             switch c.kind {
             case .file: return .files(c.fileURLs)
             case .image: return c.imageName.map { .image(images.url(for: $0)) }
+            case .secret: return .secret(c.text)
             default:
                 let rich = c.richType.flatMap { type in c.richData.map { RichText(type: type, data: $0) } }
                 return .text(c.text, rich: rich)
@@ -362,7 +379,9 @@ final class ShelfModel: ObservableObject {
         case .clip(let c):
             var list: [ShelfAction] = []
             switch c.kind {
-            case .text, .email, .path, .shell, .secret:
+            case .secret:
+                break
+            case .text, .email, .path, .shell:
                 if c.kind == .path {
                     let url = URL(fileURLWithPath: (c.text as NSString).expandingTildeInPath)
                     if FileManager.default.fileExists(atPath: url.path) {
@@ -372,7 +391,7 @@ final class ShelfModel: ObservableObject {
                 if c.kind == .email, let url = URL(string: "mailto:\(c.text)") {
                     list.append(ShelfAction(title: "Write email") { NSWorkspace.shared.open(url) })
                 }
-                if c.richData != nil {
+                if c.richType != nil {
                     list.append(ShelfAction(title: "Paste as plain text") { [weak self] in self?.paste(.clip(c), plain: true) })
                 }
                 list.append(ShelfAction(title: "Save as note") { [weak self] in self?.saveAsNote(c) })
@@ -390,8 +409,15 @@ final class ShelfModel: ObservableObject {
                     list.append(ShelfAction(title: "Copy SwiftUI") { [weak self] in self?.copy(color.swiftUI, label: "SwiftUI color") })
                 }
             case .code:
-                if let pretty = Self.prettyJSON(c.text) {
-                    list.append(ShelfAction(title: "Format JSON") { [weak self] in self?.copy(pretty, label: "formatted JSON") })
+                if Self.prettyJSON(c.text) != nil || c.text.count >= AppDatabase.previewLength {
+                    list.append(ShelfAction(title: "Format JSON") { [weak self] in
+                        guard let self else { return }
+                        if let pretty = Self.prettyJSON(self.full(c).text) {
+                            self.copy(pretty, label: "formatted JSON")
+                        } else {
+                            self.flash("That isn't JSON")
+                        }
+                    })
                 }
                 list.append(ShelfAction(title: "Save as snippet") { [weak self] in self?.saveAsSnippet(c) })
             case .image:
@@ -442,7 +468,7 @@ final class ShelfModel: ObservableObject {
         switch item {
         case .clip(let c):
             guard let id = c.id else { return }
-            if let name = try? db.deleteClip(id: id), (try? db.imageNamesInUse().contains(name)) != true {
+            if let name = try? db.deleteClip(id: id), !protectedImageNames.contains(name) {
                 images.delete(name)
             }
             stack.remove(id)
@@ -458,14 +484,23 @@ final class ShelfModel: ObservableObject {
         if let selected { delete(selected) }
     }
 
-    func saveAsSnippet(_ clip: Clip) {
+    /// Images still needed: by any clip, or by clips a pending "Clear history" may restore.
+    var protectedImageNames: Set<String> {
+        let used = (try? db.imageNamesInUse()) ?? Set((try? db.clips(in: .history, limit: .max).compactMap(\.imageName)) ?? [])
+        return used.union(undoableClear?.compactMap(\.imageName) ?? [])
+    }
+
+    func saveAsSnippet(_ preview: Clip) {
+        guard preview.kind != .secret else { return }
+        let clip = full(preview)
         let title = String(clip.text.split(separator: "\n").first ?? "Snippet").prefix(48)
         _ = try? db.saveSnippet(Snippet(title: String(title), body: clip.text))
         flash("Saved to Snippets")
     }
 
     func saveAsNote(_ clip: Clip) {
-        _ = try? db.addNote(clip.text)
+        guard clip.kind != .secret else { return }
+        _ = try? db.addNote(full(clip).text)
         flash("Saved to Quick notes")
         reload()
     }
@@ -515,7 +550,7 @@ final class ShelfModel: ObservableObject {
         selectedID = ShelfItem.clip(clip).id
         editor = ClipEditorState(
             clipID: id, kind: clip.kind, label: clip.label ?? "", tag: clip.tag ?? "",
-            colorName: clip.colorName, note: clip.note ?? "", text: clip.text, originalText: clip.text,
+            colorName: clip.colorName, note: clip.note ?? "", text: full(clip).text, originalText: full(clip).text,
             focusNote: focusNote)
         focusField = .editor
     }
@@ -634,7 +669,7 @@ final class ShelfModel: ObservableObject {
         switch item {
         case .clip(let c):
             guard c.kind != .secret else { return }
-            text = c.kind == .image ? (c.ocrText ?? "") : c.text
+            text = c.kind == .image ? (c.ocrText ?? "") : full(c).text
         case .snippet(let s): text = s.body
         case .secret: return
         }
@@ -645,6 +680,7 @@ final class ShelfModel: ObservableObject {
     func openNote(_ note: Note) {
         flushNoteSave()
         editingNoteID = note.id
+        savedNoteBody = note.body
         noteBody = note.body
         noteSaveTask?.cancel()
         focusField = .noteEditor
@@ -692,9 +728,10 @@ final class ShelfModel: ObservableObject {
 
     func flushNoteSave() {
         noteSaveTask?.cancel()
-        guard let id = editingNoteID, let note = notes.first(where: { $0.id == id }), note.body != noteBody else { return }
+        guard let id = editingNoteID, noteBody != savedNoteBody else { return }
         if noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
         try? db.updateNote(id: id, body: noteBody)
+        savedNoteBody = noteBody
         if let index = notes.firstIndex(where: { $0.id == id }) {
             notes[index].body = noteBody
         }
@@ -720,7 +757,8 @@ final class ShelfModel: ObservableObject {
             switch c.kind {
             case .file: return c.fileURLs.first.flatMap { NSItemProvider(contentsOf: $0) } ?? NSItemProvider()
             case .image: return c.imageName.flatMap { NSItemProvider(contentsOf: images.url(for: $0)) } ?? NSItemProvider()
-            default: return NSItemProvider(object: c.text as NSString)
+            case .secret: return NSItemProvider()
+            default: return NSItemProvider(object: full(c).text as NSString)
             }
         case .snippet(let s): return NSItemProvider(object: s.body as NSString)
         case .secret: return NSItemProvider()

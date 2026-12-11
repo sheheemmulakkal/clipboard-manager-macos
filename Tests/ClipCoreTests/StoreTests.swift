@@ -148,6 +148,49 @@ final class StoreTests: XCTestCase {
         XCTAssertNil(try db.clip(id: dup.id!), "the duplicate is merged away")
     }
 
+    func testEditKeepsWhatTheDuplicateHad() throws {
+        let a = try ingestor.ingest(.text("draft"), source: .unknown)
+        let b = try ingestor.ingest(.text("final"), source: .unknown)
+        try db.setPinned(true, clipID: b.id!)
+        try db.updateDetails(clipID: b.id!, label: "Keeper", tag: "Work", colorName: nil, note: "important")
+        try db.updateText(clipID: a.id!, text: "final")
+        let merged = try XCTUnwrap(try db.clip(id: a.id!))
+        XCTAssertTrue(merged.pinned)
+        XCTAssertEqual(merged.label, "Keeper")
+        XCTAssertEqual(merged.note, "important")
+        XCTAssertEqual(try db.clipCount(), 1)
+    }
+
+    func testRecopyReplacesFormatting() throws {
+        _ = try ingestor.ingest(.text("styled"), source: .unknown, rich: RichText(type: "public.rtf", data: Data("{\\rtf1}".utf8)))
+        let again = try ingestor.ingest(.text("styled"), source: .unknown)
+        XCTAssertNil(try db.clip(id: again.id!)?.richData)
+    }
+
+    func testListsLoadPreviewsOnly() throws {
+        let long = String(repeating: "a", count: AppDatabase.previewLength + 500)
+        let clip = try ingestor.ingest(.text(long), source: .unknown, rich: RichText(type: "public.rtf", data: Data("{\\rtf1}".utf8)))
+        let listed = try XCTUnwrap(try db.clips(in: .history).first)
+        XCTAssertEqual(listed.text.count, AppDatabase.previewLength)
+        XCTAssertNil(listed.richData)
+        XCTAssertEqual(listed.richType, "public.rtf")
+        XCTAssertEqual(try db.clip(id: clip.id!)?.text.count, long.count)
+    }
+
+    func testImportRejectsUnsafeImageNames() throws {
+        var bad = Clip(kind: .image, text: "", imageName: "../../escape", contentHash: "i:bad")
+        bad.id = 99
+        let archive = ClipArchive(exportedAt: Date(), clips: [.init(clip: bad, image: Self.pngData(), pinboardName: nil)],
+                                  pinboards: [], snippets: [], notes: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.dataEncodingStrategy = .base64
+        let result = try db.importArchive(try encoder.encode(archive), images: images)
+        XCTAssertEqual(result.clips, 0)
+        XCTAssertTrue(images.storedNames().isEmpty)
+        XCTAssertFalse(images.url(for: "../x").path.contains(".."))
+    }
+
     func testClearHistoryCanBeUndone() throws {
         let a = try ingestor.ingest(.text("one"), source: .unknown)
         let pinned = try ingestor.ingest(.text("two"), source: .unknown)

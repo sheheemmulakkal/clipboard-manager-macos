@@ -63,7 +63,7 @@ enum CommandLineEntry {
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "app.clip.Clip")
             .filter { $0.processIdentifier != me && !$0.isTerminated }
         if !others.isEmpty {
-            CommandRelay.send((command == .start ? ClipCommand.show : command).url!)
+            CommandRelay.send((command == .start ? ClipCommand.show : command).url!, folder: AppEnvironment.dataDirectory)
             exit(0)
         }
 
@@ -101,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         MainActor.assumeIsolated {
             for url in urls {
-                if let command = ClipCommand.from(url: url) { AppEnvironment.shared.run(command) }
+                if let command = ClipCommand.from(url: url) { AppEnvironment.shared.runFromLink(command) }
             }
         }
     }

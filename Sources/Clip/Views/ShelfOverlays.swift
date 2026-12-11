@@ -49,7 +49,7 @@ struct PreviewView: View {
             var parts = [c.sourceName, RelativeTime.string(from: c.createdAt, now: model.now)]
             if let d = c.dimensionsText { parts.insert(d, at: 0) }
             if c.kind.isTextual {
-                parts.insert("\(c.text.count.formatted()) characters", at: 0)
+                parts.insert("\(model.full(c).text.count.formatted()) characters", at: 0)
             }
             if c.useCount > 0 { parts.append("pasted \(c.useCount)×") }
             return parts.compactMap { $0 }.joined(separator: " · ")
@@ -61,7 +61,8 @@ struct PreviewView: View {
     @ViewBuilder
     private var content: some View {
         switch item {
-        case .clip(let clip):
+        case .clip(let preview):
+            let clip = model.full(preview)
             switch clip.kind {
             case .image:
                 if let name = clip.imageName, let image = NSImage(contentsOf: model.images.url(for: name)) {

@@ -90,6 +90,8 @@ final class AppSettings: ObservableObject {
     @Published var captureSecrets: Bool { didSet { save(captureSecrets, "captureSecrets") } }
     @Published var secretLifetime: Int { didSet { save(secretLifetime, "secretLifetime") } }
     @Published var ocrEnabled: Bool { didSet { save(ocrEnabled, "ocrEnabled") } }
+    /// Save copied keys, tokens and passwords to history like other text (off: memory only).
+    @Published var saveDetectedSecrets: Bool { didSet { save(saveDetectedSecrets, "saveDetectedSecrets") } }
     @Published var paused: Bool { didSet { save(paused, "paused") } }
     @Published var onboarded: Bool { didSet { save(onboarded, "onboarded") } }
     @Published var theme: String { didSet { save(theme, "theme") } }
@@ -118,13 +120,14 @@ final class AppSettings: ObservableObject {
             "ocrEnabled": true, "paused": false, "onboarded": false, "theme": AppTheme.system.rawValue,
             "accent": AccentChoice.amber.rawValue, "shelfSize": ShelfSize.regular.rawValue,
             "showTimestamps": true, "keepOpen": false, "digitsPaste": true, "maxTextKB": 1024,
-            "maxImageSide": 8192, "clearUndoSeconds": 5,
+            "maxImageSide": 8192, "clearUndoSeconds": 5, "saveDetectedSecrets": false,
         ])
         historyLimit = defaults.integer(forKey: "historyLimit")
         retentionDays = defaults.integer(forKey: "retentionDays")
         captureSecrets = defaults.bool(forKey: "captureSecrets")
         secretLifetime = defaults.integer(forKey: "secretLifetime")
         ocrEnabled = defaults.bool(forKey: "ocrEnabled")
+        saveDetectedSecrets = defaults.bool(forKey: "saveDetectedSecrets")
         paused = defaults.bool(forKey: "paused")
         onboarded = defaults.bool(forKey: "onboarded")
         theme = defaults.string(forKey: "theme") ?? AppTheme.system.rawValue

@@ -34,7 +34,14 @@ public struct ClipDraft: Sendable {
 
 // MARK: - Clips
 
+extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
 extension AppDatabase {
+    /// Characters of text loaded for list previews.
+    public static let previewLength = 4000
+
     /// Saves a capture. Copying the same content again moves the existing clip to the front
     /// instead of adding a duplicate.
     @discardableResult
@@ -44,10 +51,9 @@ extension AppDatabase {
                 existing.createdAt = draft.date
                 existing.sourceBundleID = draft.source.bundleID ?? existing.sourceBundleID
                 existing.sourceName = draft.source.name ?? existing.sourceName
-                if let rich = draft.rich {
-                    existing.richType = rich.type
-                    existing.richData = rich.data
-                }
+                // The new copy's formatting (or lack of it) wins.
+                existing.richType = draft.rich?.type
+                existing.richData = draft.rich?.data
                 try existing.update(db)
                 return existing
             }
@@ -68,7 +74,15 @@ extension AppDatabase {
     public func clips(in scope: ClipScope, matching query: String = "", kinds: Set<ClipKind>? = nil,
                       tag: String? = nil, limit: Int = 300) throws -> [Clip] {
         try writer.read { db in
-            var sql = "SELECT clip.* FROM clip"
+            // Lists show previews: long text is cut and formatted copies are left out.
+            // Use `clip(id:)` for the full clip before pasting or editing.
+            var sql = """
+                SELECT clip.id, clip.kind, substr(clip.text, 1, \(Self.previewLength)) AS text, clip.ocrText,
+                       clip.filePaths, clip.imageName, clip.sourceBundleID, clip.sourceName, clip.contentHash,
+                       clip.createdAt, clip.pinned, clip.pinboardID, clip.useCount, clip.label, clip.tag,
+                       clip.colorName, clip.note, clip.richType, NULL AS richData, clip.pixelWidth, clip.pixelHeight
+                FROM clip
+                """
             var arguments: [(any DatabaseValueConvertible)?] = []
             var conditions: [String] = []
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -121,7 +135,18 @@ extension AppDatabase {
         try writer.write { db in
             guard var clip = try Clip.fetchOne(db, key: clipID), clip.kind.isTextual else { return }
             let hash = ContentHash.of("t", text)
-            try db.execute(sql: "DELETE FROM clip WHERE contentHash = ? AND id != ?", arguments: [hash, clipID])
+            // A clip that already has this text is merged in: its pin, pinboard and details
+            // carry over where this clip has none, so nothing the user kept is lost.
+            if let other = try Clip.filter(Column("contentHash") == hash && Column("id") != clipID).fetchOne(db) {
+                clip.pinned = clip.pinned || other.pinned
+                clip.pinboardID = clip.pinboardID ?? other.pinboardID
+                clip.label = clip.label ?? other.label
+                clip.tag = clip.tag ?? other.tag
+                clip.colorName = clip.colorName ?? other.colorName
+                clip.note = [clip.note, other.note].compactMap { $0 }.joined(separator: "\n\n").nilIfEmpty
+                clip.useCount += other.useCount
+                _ = try other.delete(db)
+            }
             clip.text = text
             clip.kind = ContentClassifier.classify(text)
             clip.contentHash = hash

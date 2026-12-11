@@ -83,11 +83,18 @@ final class AppEnvironment: ObservableObject {
             forName: CommandRelay.notification, object: nil, queue: .main
         ) { note in
             let url = (note.userInfo?["url"] as? String).flatMap(URL.init(string:))
+            let token = note.userInfo?["token"] as? String
             MainActor.assumeIsolated {
-                if let url, let command = ClipCommand.from(url: url) { AppEnvironment.shared.run(command) }
+                // Only processes that can read the user's private token file may send commands.
+                guard token == CommandRelay.currentToken, let url, let command = ClipCommand.from(url: url) else {
+                    Log.info("Ignored a command without a valid token")
+                    return
+                }
+                AppEnvironment.shared.run(command)
             }
         }
 
+        CommandRelay.makeToken(in: dataDirectory)
         prune()
         removeOrphanImages()
         let timer = Timer(timeInterval: 3600, repeats: true) { [weak self] _ in
@@ -112,7 +119,29 @@ final class AppEnvironment: ObservableObject {
 
     // MARK: Commands
 
-    /// Carries out a command from the command line or a clip:// link.
+    /// A clip:// link can come from any app or web page, so commands that stop recording,
+    /// clear history or quit ask first.
+    func runFromLink(_ command: ClipCommand) {
+        let question: String? = switch command {
+        case .pause, .togglePause: "Pause clipboard recording?"
+        case .clear: "Clear clipboard history?"
+        case .quit: "Quit Clip?"
+        case .reload: "Restart Clip?"
+        default: nil
+        }
+        if let question {
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.messageText = question
+            alert.informativeText = "Another app asked Clip to do this through a clip:// link."
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        run(command)
+    }
+
+    /// Carries out a command from the command line or a confirmed clip:// link.
     func run(_ command: ClipCommand) {
         Log.info("Command: \(command.urlPath ?? "?")")
         switch command {
@@ -137,7 +166,8 @@ final class AppEnvironment: ObservableObject {
         let path = Bundle.main.bundlePath
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "sleep 0.6; /usr/bin/open \"$0\"", path]
+        task.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; /usr/bin/open \"$0\"",
+                          path, String(ProcessInfo.processInfo.processIdentifier)]
         try? task.run()
         NSApp.terminate(nil)
     }
@@ -150,17 +180,50 @@ final class AppEnvironment: ObservableObject {
             model.addSecret(value, source: source)
             return
         }
-        do {
-            let clip = try ingestor.ingest(capture.content, source: source, rich: capture.rich, limits: settings.limits)
+        var source = source
+        if case .image = capture.content,
+           !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.screencaptureui").isEmpty {
+            // ⌃⌘⇧3/4 copies through the screenshot tool, while another app is still frontmost.
+            source = SourceApp(bundleID: "com.apple.screencaptureui", name: "Screenshot")
+        }
+        // Keys, tokens and passwords are treated like password-manager copies: held in memory,
+        // hidden, forgotten after a while, never written to disk (unless the user opts in).
+        if case .text(let text) = capture.content, !settings.saveDetectedSecrets,
+           text.utf8.count <= settings.limits.maxTextBytes, ContentClassifier.classify(text) == .secret {
+            if settings.captureSecrets { model.addSecret(text, source: source) }
+            return
+        }
+
+        // Hashing, decoding and writing images is slow: do it off the main thread, in order.
+        let ingestor = self.ingestor
+        let limits = settings.limits
+        let ocr = settings.ocrEnabled
+        let captured = capture
+        let from = source
+        Self.ingestQueue.async {
+            let result = Result { try ingestor.ingest(captured.content, source: from, rich: captured.rich, limits: limits) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    AppEnvironment.shared.finishIngest(result, source: from, ocr: ocr)
+                }
+            }
+        }
+    }
+
+    private static let ingestQueue = DispatchQueue(label: "app.clip.ingest", qos: .userInitiated)
+
+    private func finishIngest(_ result: Result<Clip, Error>, source: SourceApp, ocr: Bool) {
+        switch result {
+        case .success(let clip):
             model.didCapture(clip)
-            if clip.kind == .image, clip.ocrText == nil, settings.ocrEnabled, let id = clip.id, let name = clip.imageName {
+            if clip.kind == .image, clip.ocrText == nil, ocr, let id = clip.id, let name = clip.imageName {
                 recognizeText(clipID: id, imageName: name)
             }
             if settings.historyLimit > 0, (clip.id ?? 0) % 25 == 0 { prune() }
-        } catch IngestError.tooLarge {
+        case .failure(IngestError.tooLarge):
             Log.info("Skipped a copy over the size limit from \(source.bundleID ?? "unknown app")")
             model.flash("Skipped a copy over the size limit")
-        } catch {
+        case .failure(let error):
             Log.error("Couldn't save clip: \(error.localizedDescription)")
         }
     }
@@ -180,8 +243,7 @@ final class AppEnvironment: ObservableObject {
         let age = settings.retentionDays > 0 ? TimeInterval(settings.retentionDays) * 86_400 : nil
         guard limit != nil || age != nil else { return }
         if let removed = try? db.prune(maxCount: limit, maxAge: age) {
-            let used = (try? db.imageNamesInUse()) ?? []
-            Set(removed).subtracting(used).forEach(images.delete)
+            Set(removed).subtracting(model.protectedImageNames).forEach(images.delete)
             if !removed.isEmpty { model.reload() }
         }
     }
@@ -207,13 +269,16 @@ final class AppEnvironment: ObservableObject {
         panel.message = "The file holds your clips, notes and snippets unencrypted. Keep it somewhere private."
         NSApp.activate()
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let data = try db.exportArchive(images: images)
-            try data.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            Notifier.post(title: "History exported", body: url.lastPathComponent)
-        } catch {
-            alert("Couldn't export history", error)
+        let db = self.db, images = self.images
+        Task.detached(priority: .userInitiated) {
+            do {
+                let data = try db.exportArchive(images: images)
+                try data.write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                await MainActor.run { Notifier.post(title: "History exported", body: url.lastPathComponent) }
+            } catch {
+                await MainActor.run { AppEnvironment.shared.alert("Couldn't export history", error) }
+            }
         }
     }
 
@@ -223,21 +288,25 @@ final class AppEnvironment: ObservableObject {
         panel.allowedContentTypes = [.json]
         NSApp.activate()
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let result = try db.importArchive(try Data(contentsOf: url), images: images)
-            AppDatabase.restrictPermissions(of: dataDirectory)
-            model.reload()
-            let summary = "Added \(result.clips) clips, \(result.notes) notes, \(result.snippets) snippets and \(result.pinboards) pinboards."
-            let done = NSAlert()
-            done.messageText = "History imported"
-            done.informativeText = summary
-            done.runModal()
-        } catch {
-            alert("Couldn't import that file", error)
+        let db = self.db, images = self.images, folder = dataDirectory
+        Task.detached(priority: .userInitiated) {
+            do {
+                let result = try db.importArchive(try Data(contentsOf: url), images: images)
+                AppDatabase.restrictPermissions(of: folder)
+                await MainActor.run {
+                    AppEnvironment.shared.model.reload()
+                    let done = NSAlert()
+                    done.messageText = "History imported"
+                    done.informativeText = "Added \(result.clips) clips, \(result.notes) notes, \(result.snippets) snippets and \(result.pinboards) pinboards."
+                    done.runModal()
+                }
+            } catch {
+                await MainActor.run { AppEnvironment.shared.alert("Couldn't import that file", error) }
+            }
         }
     }
 
-    private func alert(_ title: String, _ error: Error) {
+    func alert(_ title: String, _ error: Error) {
         Log.error("\(title): \(error)")
         let alert = NSAlert()
         alert.messageText = title
@@ -322,12 +391,25 @@ enum Notifier {
     }
 }
 
-/// Passes commands from `Clip <command>` to the running app.
+/// Passes commands from `Clip <command>` to the running app. Each launch writes a random token
+/// to a file only the user can read; commands must carry it.
 enum CommandRelay {
     static let notification = Notification.Name("app.clip.command")
+    nonisolated(unsafe) private(set) static var currentToken: String?
 
-    static func send(_ url: URL) {
+    static func tokenURL(in folder: URL) -> URL { folder.appendingPathComponent("command-token") }
+
+    static func makeToken(in folder: URL) {
+        let token = UUID().uuidString + UUID().uuidString
+        let url = tokenURL(in: folder)
+        try? FileManager.default.removeItem(at: url)
+        FileManager.default.createFile(atPath: url.path, contents: Data(token.utf8), attributes: [.posixPermissions: 0o600])
+        currentToken = token
+    }
+
+    static func send(_ url: URL, folder: URL) {
+        let token = (try? String(contentsOf: tokenURL(in: folder), encoding: .utf8)) ?? ""
         DistributedNotificationCenter.default().postNotificationName(
-            notification, object: nil, userInfo: ["url": url.absoluteString], deliverImmediately: true)
+            notification, object: nil, userInfo: ["url": url.absoluteString, "token": token], deliverImmediately: true)
     }
 }

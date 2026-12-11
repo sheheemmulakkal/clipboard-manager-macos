@@ -362,7 +362,7 @@ private struct CardMenu: View {
 
     var body: some View {
         Button("Paste") { model.paste(item) }
-        if item.clip?.richData != nil {
+        if item.clip?.richType != nil {
             Button("Paste as Plain Text") { model.paste(item, plain: true) }
         }
         Button("Copy") { model.copyItem(item) }

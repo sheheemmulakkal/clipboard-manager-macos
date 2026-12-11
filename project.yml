@@ -12,7 +12,7 @@ settings:
     CODE_SIGN_STYLE: Manual
     DEVELOPMENT_TEAM: ""
     ENABLE_HARDENED_RUNTIME: NO
-    MARKETING_VERSION: "0.2.0"
+    MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
 packages:
   GRDB:
@@ -47,7 +47,7 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSApplicationCategoryType: public.app-category.productivity
-        NSHumanReadableCopyright: "Clip — a quiet clipboard for Mac"
+        NSHumanReadableCopyright: "© 2026 Muhammed Sheheem. MIT License."
         CFBundleURLTypes:
           - CFBundleURLName: app.clip.command
             CFBundleURLSchemes: [clip]
@@ -55,6 +55,13 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.clip.Clip
         PRODUCT_NAME: Clip
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: Sources/Clip/Clip.entitlements
+      configs:
+        Release:
+          ENABLE_HARDENED_RUNTIME: YES
+          DEAD_CODE_STRIPPING: YES
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
   ClipCoreTests:
     type: bundle.unit-test
     platform: macOS

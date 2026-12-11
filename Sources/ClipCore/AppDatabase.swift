@@ -108,6 +108,12 @@ public final class AppDatabase: Sendable {
             }
         }
 
+        migrator.registerMigration("v3") { db in
+            try db.create(index: "clip_on_pinned", on: "clip", columns: ["pinned", "createdAt"], ifNotExists: true)
+            try db.create(index: "clip_on_tag", on: "clip", columns: ["tag"], ifNotExists: true)
+            try db.create(index: "clip_on_createdAt", on: "clip", columns: ["createdAt"], ifNotExists: true)
+        }
+
         return migrator
     }
 
