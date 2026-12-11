@@ -41,6 +41,7 @@ enum Paster {
     }
 
     static var isTrusted: Bool { AXIsProcessTrusted() }
+    private static var askedForTrust = false
 
     /// Shows the system prompt that sends the user to Accessibility settings.
     static func requestTrust() {
@@ -73,7 +74,11 @@ enum Paster {
     static func paste(_ payload: PastePayload, plain: Bool = false) -> Bool {
         write(payload, plain: plain)
         guard isTrusted else {
-            requestTrust()
+            // Ask once per launch; after that the shelf just says the clip was copied.
+            if !askedForTrust {
+                askedForTrust = true
+                requestTrust()
+            }
             return false
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
